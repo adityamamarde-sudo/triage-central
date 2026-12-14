@@ -498,7 +498,7 @@ class SarvamLiveSession:
             if asyncio.iscoroutine(res):
                 await res
 
-    async def close(self, *, send_end: bool = True, drain_timeout: float = 1.5) -> None:
+    async def close(self, *, send_end: bool = True, drain_timeout: float = 3.5) -> None:
         """Send `end` to Sarvam, drain trailing final transcripts, and clean up resources."""
         if self._closed:
             self._release_slot()
@@ -536,3 +536,60 @@ class SarvamLiveSession:
             await self.translator.close()
 
         self._receiver_task = None
+
+
+async def transcribe_wav_rest(
+    settings: Settings,
+    wav_bytes: bytes,
+) -> TranscriptUpdate | None:
+    """Fallback batch Sarvam REST STT (`saaras:v3`) + English translation for complete call WAV."""
+    if not settings.sarvam_api_key or not wav_bytes:
+        return None
+
+    stt_url = "https://api.sarvam.ai/speech-to-text"
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                stt_url,
+                headers={"api-subscription-key": settings.sarvam_api_key},
+                files={"file": ("call.wav", wav_bytes, "audio/wav")},
+                data={"model": "saaras:v3", "mode": "transcribe"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:
+        logger.warning("Sarvam REST STT fallback failed: %s", exc)
+        return None
+
+    transcript = str(data.get("transcript") or "").strip()
+    if not transcript:
+        return None
+
+    lang_code = str(data.get("language_code") or "en-IN").strip() or "en-IN"
+    prob_raw = data.get("language_probability")
+    confidence = float(prob_raw) if prob_raw is not None else 0.9
+
+    english_text = transcript
+    if not lang_code.lower().startswith("en"):
+        translator = SarvamTranslator(
+            api_key=settings.sarvam_api_key,
+            translate_url=settings.sarvam_translate_url,
+            model=settings.sarvam_translate_model,
+        )
+        try:
+            translated = await translator.translate_to_english(transcript, lang_code)
+            if translated:
+                english_text = translated
+        except Exception as exc:
+            logger.warning("Sarvam REST STT translation fallback failed: %s", exc)
+        finally:
+            await translator.close()
+
+    return TranscriptUpdate(
+        event_type="transcript.final",
+        original_text=transcript,
+        english_text=english_text,
+        language_code=lang_code,
+        is_final=True,
+        language_confidence=confidence,
+    )

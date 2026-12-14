@@ -44,6 +44,7 @@ from app.exotel_protocol import (
     encode_pcm_chunk,
     parse_exotel_event,
 )
+from app.filtering import compute_pcm_rms
 from app.greeting import build_outbound_media_frames, load_greeting_pcm
 from app.repository import (
     AmbulanceAlreadyAssignedError,
@@ -56,6 +57,7 @@ from app.sarvam_client import (
     SarvamConcurrencyLimiter,
     SarvamLiveSession,
     TranscriptUpdate,
+    transcribe_wav_rest,
 )
 from app.scoring import (
     GeminiUrgencyAdvisor,
@@ -223,6 +225,7 @@ def create_app(
     call_details_fetcher: CallDetailsFetcherFn | None = None,
     tts_synthesizer: TtsSynthesizerFn | None = None,
     exotel_users_fetcher: ExotelUsersFetcherFn | None = None,
+    rest_stt_transcriber: Callable[[Settings, bytes], Any] | None = None,
 ) -> FastAPI:
     """Create and configure the Triage Central FastAPI application."""
     cfg = settings or get_settings()
@@ -2375,6 +2378,48 @@ def create_app(
             )
         return None
 
+    async def _finalize_rest_stt_if_missing(
+        session: CallStreamSession,
+        pending_llm_tasks: set[asyncio.Task[None]],
+    ) -> None:
+        """Run Sarvam REST STT (`saaras:v3`) on audible call audio if streaming emitted no final text."""
+        if not cfg.sarvam_enable_live_stt or session.final_original_segments:
+            return
+        if session.stt_status in ("error", "disabled", "unconfigured", "concurrency_limit_human_fallback"):
+            return
+        if not cfg.sarvam_api_key and rest_stt_transcriber is None:
+            return
+        if session.bytes_received < 1600:
+            return
+        rms = compute_pcm_rms(bytes(session._pcm_buffer))
+        if rms < min(cfg.silent_rms_threshold, 50.0):
+            return
+
+        wav_bytes = session.build_live_wav_bytes()
+        if not wav_bytes:
+            return
+
+        transcriber = rest_stt_transcriber or transcribe_wav_rest
+        update = await transcriber(cfg, wav_bytes)
+        if update is None or not update.original_text.strip():
+            return
+
+        prior = manager.caller_history.get_prior_non_emergency_count(session.from_number)
+        session.handle_transcript_update(
+            update,
+            prior_non_emergency_calls=prior,
+            low_confidence_threshold=cfg.low_confidence_threshold,
+            min_speech_seconds=cfg.min_speech_seconds,
+            silent_rms_threshold=cfg.silent_rms_threshold,
+            repeated_call_threshold=cfg.repeated_call_threshold,
+        )
+        session.stt_status = "completed"
+        if active_llm_advisor is not None:
+            task = asyncio.create_task(_run_llm_triage_update(session))
+            pending_llm_tasks.add(task)
+            task.add_done_callback(pending_llm_tasks.discard)
+        _sync_session_to_db(session)
+
     async def _send_greeting(websocket: WebSocket, session: CallStreamSession) -> None:
         """Send an Exotel-aligned outbound PCM greeting followed by a mark event."""
         if not cfg.exotel_enable_greeting or not session.stream_sid:
@@ -2587,6 +2632,7 @@ def create_app(
                         await sarvam_session.close(send_end=True)
                         if session.stt_status in ("streaming", "reconnecting"):
                             session.stt_status = "completed"
+                    await _finalize_rest_stt_if_missing(session, pending_llm_tasks)
                     if pending_llm_tasks:
                         await asyncio.gather(*list(pending_llm_tasks), return_exceptions=True)
                     prior = manager.caller_history.get_prior_non_emergency_count(session.from_number)
@@ -2616,6 +2662,13 @@ def create_app(
             if was_transfer_active:
                 session.human_transfer_state = "ENDED"
                 manager.broadcast_event({"event_type": "human_transfer.ended", "call_id": session.call_id})
+            if sarvam_session is not None:
+                await sarvam_session.close(send_end=stop_received or transferred)
+                if session.stt_status in ("streaming", "reconnecting"):
+                    session.stt_status = "completed" if (stop_received or transferred) else "disconnected"
+            await _finalize_rest_stt_if_missing(session, pending_llm_tasks)
+            if pending_llm_tasks:
+                await asyncio.gather(*list(pending_llm_tasks), return_exceptions=True)
             prior = manager.caller_history.get_prior_non_emergency_count(session.from_number)
             session.evaluate_triage(
                 prior_non_emergency_calls=prior,
@@ -2629,12 +2682,6 @@ def create_app(
                 session.from_number,
                 has_emergency_content=bool(session.matched_codes and session.urgency_score >= 40),
             )
-            if sarvam_session is not None:
-                await sarvam_session.close(send_end=stop_received or transferred)
-                if session.stt_status in ("streaming", "reconnecting"):
-                    session.stt_status = "completed" if (stop_received or transferred) else "disconnected"
-            if pending_llm_tasks:
-                await asyncio.gather(*list(pending_llm_tasks), return_exceptions=True)
             manager.complete_session(session, abrupt=not (stop_received or transferred), transferred=transferred)
             if outbound_pump_task is not None:
                 await asyncio.gather(outbound_pump_task, return_exceptions=True)

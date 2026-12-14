@@ -768,4 +768,88 @@ async def test_sarvam_partial_punctuation_deduplication(tmp_path: Path) -> None:
     assert emitted[0].original_text == "accident"
 
 
+def test_rest_stt_fallback_finalizes_missing_transcript_on_hangup(tmp_path: Path) -> None:
+    """If streaming STT only emits partials before hangup, REST STT fallback finalizes accurate text."""
+    class _PartialOnlySarvam:
+        def __init__(self, on_transcript):
+            self.on_transcript = on_transcript
+            self.concurrency_limiter = None
+            self.on_reconnect = None
+            self.call_id = ""
+            self.is_active = True
+
+        async def start(self) -> bool:
+            return True
+
+        async def send_audio_base64(self, _payload: str) -> None:
+            self.on_transcript(
+                TranscriptUpdate(
+                    event_type="transcript.partial",
+                    original_text="Hello, are you listening?",
+                    english_text="Hello, are you listening?",
+                    language_code="en-IN",
+                    is_final=False,
+                )
+            )
+
+        async def close(self, send_end: bool = True, drain_timeout: float = 3.5) -> None:
+            self.is_active = False
+
+    async def _mock_rest_transcriber(_cfg: Settings, wav_bytes: bytes) -> TranscriptUpdate:
+        assert wav_bytes[:4] == b"RIFF"
+        return TranscriptUpdate(
+            event_type="transcript.final",
+            original_text="इथे एक्सीडेंट झाला आहे, लवकर रुग्णवाहिका पाठवा.",
+            english_text="There has been an accident here, please send an ambulance quickly.",
+            language_code="mr-IN",
+            is_final=True,
+            language_confidence=0.95,
+        )
+
+    app = create_app(
+        _phase10_settings(tmp_path, sarvam_enable_live_stt=True, exotel_enable_greeting=False),
+        sarvam_session_factory=lambda _c, _sr, _l, on_t, _on_e: _PartialOnlySarvam(on_t),
+        rest_stt_transcriber=_mock_rest_transcriber,
+    )
+    loud_pcm = (b"\x00\x10" * 1600)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/exotel") as ws:
+            ws.send_json({"event": "connected", "protocol": "CallStream", "version": "1.0.0"})
+            ws.send_json(
+                {
+                    "event": "start",
+                    "sequence_number": "1",
+                    "stream_sid": "MZ_REST_1",
+                    "start": {
+                        "stream_sid": "MZ_REST_1",
+                        "call_sid": "CA_REST_1",
+                        "from": "+919359107858",
+                        "to": "+912048565903",
+                    },
+                }
+            )
+            ws.send_json(
+                {
+                    "event": "media",
+                    "stream_sid": "MZ_REST_1",
+                    "media": {"chunk": 1, "payload": encode_pcm_chunk(loud_pcm)},
+                }
+            )
+            ws.send_json(
+                {
+                    "event": "stop",
+                    "sequence_number": "2",
+                    "stream_sid": "MZ_REST_1",
+                    "stop": {"call_sid": "CA_REST_1", "reason": "caller hung up"},
+                }
+            )
+
+        summary = client.get("/calls/CA_REST_1").json()
+        assert summary["detected_language"] == "mr-IN"
+        assert "लवकर रुग्णवाहिका पाठवा" in summary["original_transcript"]
+        assert "ambulance" in summary["english_transcript"].lower()
+        assert summary["urgency_score"] >= 80
+
+
+
 
