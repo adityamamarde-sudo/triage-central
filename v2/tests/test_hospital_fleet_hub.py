@@ -248,3 +248,71 @@ def test_employee_directory_call_forwarding_database_explorer_and_isolation(tmp_
 
         own_del = client.delete(f"/hospitals/current/employees/{emp_a1_id}", headers=hosp_a_headers)
         assert own_del.status_code == 200
+
+
+def test_exotel_callback_preserves_env_subdomain_and_retries_cluster_on_401(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ensure HOSP-DEFAULT never overrides EXOTEL_SUBDOMAIN with api.in.exotel.com, and 401 retries companion cluster."""
+    import httpx
+    from app.callback_service import default_exotel_callback_dialer
+
+    captured_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.content = b"x"
+            self.text = str(body)
+
+        def json(self):
+            return self._body
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, **kwargs):
+            captured_urls.append(url)
+            if "api.in.exotel.com" in url:
+                return _FakeResp(401, {"RestException": {"Status": 401, "Message": "Unauthorized", "Code": 34010}})
+            return _FakeResp(200, {"Call": {"Sid": "EXO-RETRY-OK-01"}})
+
+    # 1. Verify HOSP-DEFAULT row doesn't have hardcoded api.in.exotel.com overriding env settings
+    app = create_app(_hub_settings(tmp_path))
+    with TestClient(app) as client:
+        headers = _login(client, "superadmin", "super-secret-password")
+        hosp = client.get("/hospitals/current", headers=headers).json()["hospital"]
+        assert hosp["exotel_subdomain"] == ""
+
+    # 2. Verify 401 on api.in.exotel.com automatically retries api.exotel.com and succeeds
+    import asyncio
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    cfg = Settings(
+        audio_output_dir=tmp_path / "captured_audio",
+        sqlite_db_path=tmp_path / "retry.db",
+        exotel_account_sid="triagecentral1",
+        exotel_api_key="key123",
+        exotel_api_token="tok456",
+        exotel_subdomain="api.in.exotel.com",
+        exotel_caller_id="02048565903",
+        exotel_flow_id="1421163",
+    )
+    res = asyncio.run(
+        default_exotel_callback_dialer(
+            cfg,
+            {"id": "CB-RETRY-1", "phone_number": "+919359107858"},
+        )
+    )
+    assert res.ok is True
+    assert res.exotel_call_sid == "EXO-RETRY-OK-01"
+    assert len(captured_urls) == 2
+    assert "api.in.exotel.com" in captured_urls[0]
+    assert "api.exotel.com" in captured_urls[1]

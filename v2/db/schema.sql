@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS hospitals (
     exotel_account_sid TEXT NOT NULL DEFAULT '',
     exotel_api_key TEXT NOT NULL DEFAULT '',
     exotel_api_token TEXT NOT NULL DEFAULT '',
-    exotel_subdomain TEXT NOT NULL DEFAULT 'api.in.exotel.com',
+    exotel_subdomain TEXT NOT NULL DEFAULT '',
     exotel_caller_id TEXT NOT NULL DEFAULT '',
     exotel_sender_id TEXT NOT NULL DEFAULT '',
     exotel_flow_id TEXT NOT NULL DEFAULT '',

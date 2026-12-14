@@ -300,8 +300,11 @@ def create_app(
             "gemini_api_key",
         ):
             val = str(hosp.get(key) or "").strip()
-            if val:
-                updates[key] = val
+            if not val:
+                continue
+            if key == "exotel_subdomain" and val == "api.in.exotel.com" and not str(hosp.get("exotel_api_key") or "").strip():
+                continue
+            updates[key] = val
         return replace(cfg, **updates) if updates else cfg
 
     def _resolve_hospital_for_number(to_number: str, custom_params: dict[str, Any] | None = None) -> str:
@@ -906,7 +909,7 @@ def create_app(
                 exotel_account_sid=str(payload.get("exotel_account_sid") or ""),
                 exotel_api_key=str(payload.get("exotel_api_key") or ""),
                 exotel_api_token=str(payload.get("exotel_api_token") or ""),
-                exotel_subdomain=str(payload.get("exotel_subdomain") or "api.in.exotel.com"),
+                exotel_subdomain=str(payload.get("exotel_subdomain") or ""),
                 exotel_caller_id=str(payload.get("exotel_caller_id") or ""),
                 exotel_sender_id=str(payload.get("exotel_sender_id") or ""),
                 exotel_flow_id=str(payload.get("exotel_flow_id") or ""),

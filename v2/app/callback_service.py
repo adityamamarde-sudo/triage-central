@@ -398,8 +398,46 @@ async def synthesize_sarvam_tts_pcm(
 
 
 def _normalize_subdomain(raw_subdomain: str) -> str:
-    cleaned = (raw_subdomain or "api.in.exotel.com").strip()
-    return cleaned.replace("https://", "").replace("http://", "").strip("/") or "api.in.exotel.com"
+    cleaned = (raw_subdomain or "api.exotel.com").strip()
+    return cleaned.replace("https://", "").replace("http://", "").strip("/") or "api.exotel.com"
+
+
+def _alternate_exotel_subdomain(subdomain: str) -> str:
+    """Return the companion Exotel API cluster host when 401 cluster mismatch occurs."""
+    norm = _normalize_subdomain(subdomain).lower()
+    if norm == "api.in.exotel.com":
+        return "api.exotel.com"
+    if norm == "api.exotel.com":
+        return "api.in.exotel.com"
+    return ""
+
+
+async def _post_exotel_connect(
+    settings: Settings,
+    form_data: dict[str, Any],
+) -> httpx.Response:
+    """Post to Exotel Calls/connect.json, retrying alternate regional cluster once on HTTP 401."""
+    primary_sub = _normalize_subdomain(settings.exotel_subdomain)
+    candidates = [primary_sub]
+    alt_sub = _alternate_exotel_subdomain(primary_sub)
+    if alt_sub:
+        candidates.append(alt_sub)
+
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        last_resp: httpx.Response | None = None
+        for idx, sub in enumerate(candidates):
+            url = f"https://{sub}/v1/Accounts/{settings.exotel_account_sid}/Calls/connect.json"
+            resp = await client.post(
+                url,
+                auth=(settings.exotel_api_key, settings.exotel_api_token),
+                data=form_data,
+            )
+            last_resp = resp
+            if getattr(resp, "status_code", 200) == 401 and idx + 1 < len(candidates):
+                logger.warning("Exotel 401 on cluster %s; retrying on companion cluster %s", sub, candidates[idx + 1])
+                continue
+            return resp
+        return last_resp  # type: ignore[return-value]
 
 
 async def default_exotel_callback_dialer(
@@ -428,8 +466,6 @@ async def default_exotel_callback_dialer(
             mode="mock",
         )
 
-    subdomain = _normalize_subdomain(settings.exotel_subdomain)
-    url = f"https://{subdomain}/v1/Accounts/{settings.exotel_account_sid}/Calls/connect.json"
     flow_url = f"https://my.exotel.com/{settings.exotel_account_sid}/exoml/start_voice/{flow_id}"
     form_data: dict[str, Any] = {
         "From": phone,
@@ -443,17 +479,12 @@ async def default_exotel_callback_dialer(
         form_data["StatusCallback"] = f"{base}/voice-callbacks/status-callback"
 
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(
-                url,
-                auth=(settings.exotel_api_key, settings.exotel_api_token),
-                data=form_data,
-            )
-            if getattr(resp, "status_code", 200) >= 400:
-                raw_text = getattr(resp, "text", "") or ""
-                detail = raw_text[:250] if raw_text else f"HTTP {resp.status_code}"
-                raise RuntimeError(f"Exotel HTTP {resp.status_code}: {detail}")
-            data = resp.json() if resp.content else {}
+        resp = await _post_exotel_connect(settings, form_data)
+        if getattr(resp, "status_code", 200) >= 400:
+            raw_text = getattr(resp, "text", "") or ""
+            detail = raw_text[:250] if raw_text else f"HTTP {resp.status_code}"
+            raise RuntimeError(f"Exotel HTTP {resp.status_code}: {detail}")
+        data = resp.json() if resp.content else {}
         call_obj = data.get("Call") or data.get("call") or data
         sid = str(call_obj.get("Sid") or call_obj.get("sid") or "")
         return CallbackDialResult(
@@ -631,8 +662,6 @@ async def dial_ambulance_driver(
             request_payload={"From": desk_phone or "monitor", "To": driver_phone},
         )
 
-    subdomain = _normalize_subdomain(settings.exotel_subdomain)
-    url = f"https://{subdomain}/v1/Accounts/{settings.exotel_account_sid}/Calls/connect.json"
     form_data: dict[str, Any] = {
         "From": desk_phone,
         "To": driver_phone,
@@ -640,16 +669,11 @@ async def dial_ambulance_driver(
         "CustomField": f"ambulance_id={ambulance_id}"[:120],
     }
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(
-                url,
-                auth=(settings.exotel_api_key, settings.exotel_api_token),
-                data=form_data,
-            )
-            if getattr(resp, "status_code", 200) >= 400:
-                detail = (getattr(resp, "text", "") or "")[:240] or f"HTTP {resp.status_code}"
-                raise RuntimeError(f"Exotel HTTP {resp.status_code}: {detail}")
-            data = resp.json() if resp.content else {}
+        resp = await _post_exotel_connect(settings, form_data)
+        if getattr(resp, "status_code", 200) >= 400:
+            detail = (getattr(resp, "text", "") or "")[:240] or f"HTTP {resp.status_code}"
+            raise RuntimeError(f"Exotel HTTP {resp.status_code}: {detail}")
+        data = resp.json() if resp.content else {}
         call_obj = data.get("Call") or data.get("call") or data
         sid = str(call_obj.get("Sid") or call_obj.get("sid") or "")
         return CallbackDialResult(

@@ -110,7 +110,7 @@ class SQLiteTriageRepository:
                     exotel_account_sid TEXT NOT NULL DEFAULT '',
                     exotel_api_key TEXT NOT NULL DEFAULT '',
                     exotel_api_token TEXT NOT NULL DEFAULT '',
-                    exotel_subdomain TEXT NOT NULL DEFAULT 'api.in.exotel.com',
+                    exotel_subdomain TEXT NOT NULL DEFAULT '',
                     exotel_caller_id TEXT NOT NULL DEFAULT '',
                     exotel_sender_id TEXT NOT NULL DEFAULT '',
                     exotel_flow_id TEXT NOT NULL DEFAULT '',
@@ -453,6 +453,10 @@ class SQLiteTriageRepository:
                 """,
                 (DEFAULT_HOSPITAL_ID, now, now),
             )
+            cur.execute(
+                "UPDATE hospitals SET exotel_subdomain = '' WHERE id = ? AND exotel_api_key = '' AND exotel_subdomain = 'api.in.exotel.com'",
+                (DEFAULT_HOSPITAL_ID,),
+            )
             self._conn.commit()
 
     def _seed_ambulances(self) -> None:
@@ -529,7 +533,7 @@ class SQLiteTriageRepository:
         exotel_account_sid: str = "",
         exotel_api_key: str = "",
         exotel_api_token: str = "",
-        exotel_subdomain: str = "api.in.exotel.com",
+        exotel_subdomain: str = "",
         exotel_caller_id: str = "",
         exotel_sender_id: str = "",
         exotel_flow_id: str = "",
@@ -586,7 +590,7 @@ class SQLiteTriageRepository:
                     exotel_account_sid.strip(),
                     exotel_api_key.strip(),
                     exotel_api_token.strip(),
-                    exotel_subdomain.strip() or "api.in.exotel.com",
+                    exotel_subdomain.strip(),
                     exotel_caller_id.strip(),
                     exotel_sender_id.strip(),
                     exotel_flow_id.strip(),
