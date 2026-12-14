@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import hmac
 import io
@@ -14,6 +15,7 @@ import logging
 import math
 from pathlib import Path
 import struct
+import time
 from typing import Any, Callable
 import uuid
 import wave
@@ -23,7 +25,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from app.auth import create_session_token, verify_session_token
+from app.auth import DEFAULT_HOSPITAL_ID, SUPPORTED_ROLES, create_session_token, verify_session_token
 from app.config import Settings, get_settings
 from app.dispatch_service import extract_landmark_hint, send_location_sms
 from app.followup_service import (
@@ -70,6 +72,7 @@ from app.sms_service import (
     SmsSenderFn,
     is_dlt_sms_live_configured,
 )
+from app.integration_service import WebhookDispatcher, WebhookSenderFn
 from app.callback_service import (
     CallbackDialerFn,
     CallbackDialResult,
@@ -84,6 +87,7 @@ from app.callback_service import (
     default_exotel_callback_dialer,
     default_exotel_users_fetcher,
     detect_worsening_symptoms,
+    dial_ambulance_driver,
     evaluate_dtmf_action,
     get_bilingual_phrase_parts,
     get_script_phrase,
@@ -226,6 +230,7 @@ def create_app(
     tts_synthesizer: TtsSynthesizerFn | None = None,
     exotel_users_fetcher: ExotelUsersFetcherFn | None = None,
     rest_stt_transcriber: Callable[[Settings, bytes], Any] | None = None,
+    webhook_sender: WebhookSenderFn | None = None,
 ) -> FastAPI:
     """Create and configure the Triage Central FastAPI application."""
     cfg = settings or get_settings()
@@ -251,16 +256,80 @@ def create_app(
     active_followup_caller: FollowupCallerFn = followup_caller or _default_followup
 
     async def _default_cb_dialer(cb_row: dict[str, Any]) -> CallbackDialResult:
-        return await default_exotel_callback_dialer(cfg, cb_row)
+        eff_cfg = _resolve_hospital_settings(str(cb_row.get("hospital_id") or DEFAULT_HOSPITAL_ID))
+        return await default_exotel_callback_dialer(eff_cfg, cb_row)
 
-    async def _default_details_fetcher(sid: str) -> dict[str, Any] | None:
-        return await default_exotel_call_details_fetcher(cfg, sid)
+    async def _default_details_fetcher(sid: str, hospital_id: str = DEFAULT_HOSPITAL_ID) -> dict[str, Any] | None:
+        eff_cfg = _resolve_hospital_settings(hospital_id)
+        return await default_exotel_call_details_fetcher(eff_cfg, sid)
 
     async def _default_tts(text: str, lang: str) -> tuple[bytes, str]:
         return await synthesize_sarvam_tts_pcm(cfg, text, lang)
 
     async def _default_users_fetcher() -> list[dict[str, Any]]:
         return await default_exotel_users_fetcher(cfg)
+
+    def _hospital_id_from(claims: dict[str, Any] | None) -> str:
+        if not claims:
+            return DEFAULT_HOSPITAL_ID
+        return str(claims.get("hospital_id") or DEFAULT_HOSPITAL_ID).strip() or DEFAULT_HOSPITAL_ID
+
+    def _repo_get_incident(incident_id: str, hospital_id: str = DEFAULT_HOSPITAL_ID) -> dict[str, Any] | None:
+        try:
+            return repo.get_incident(incident_id, hospital_id=hospital_id)
+        except TypeError:
+            return repo.get_incident(incident_id)
+
+    def _resolve_hospital_settings(hospital_id: str = DEFAULT_HOSPITAL_ID) -> Settings:
+        if not hasattr(repo, "get_hospital"):
+            return cfg
+        hosp = repo.get_hospital(hospital_id, include_secrets=True)
+        if not hosp:
+            return cfg
+        updates: dict[str, Any] = {}
+        for key in (
+            "exotel_account_sid",
+            "exotel_api_key",
+            "exotel_api_token",
+            "exotel_subdomain",
+            "exotel_caller_id",
+            "exotel_sender_id",
+            "exotel_flow_id",
+            "human_agent_numbers",
+            "sarvam_api_key",
+            "gemini_api_key",
+        ):
+            val = str(hosp.get(key) or "").strip()
+            if val:
+                updates[key] = val
+        return replace(cfg, **updates) if updates else cfg
+
+    def _resolve_hospital_for_number(to_number: str, custom_params: dict[str, Any] | None = None) -> str:
+        params = custom_params or {}
+        explicit = str(params.get("hospital_id") or "").strip()
+        if explicit and hasattr(repo, "get_hospital") and repo.get_hospital(explicit) is not None:
+            return explicit
+        candidates = [
+            params.get("ForwardedFrom"),
+            params.get("forwarded_from"),
+            params.get("Diversion"),
+            params.get("diversion"),
+            params.get("dialled_number"),
+            params.get("DialledNumber"),
+            params.get("sip_pbx_uri"),
+            to_number,
+        ]
+        if hasattr(repo, "resolve_hospital_id_for_number"):
+            for cand in candidates:
+                val = str(cand or "").strip()
+                if not val:
+                    continue
+                resolved = repo.resolve_hospital_id_for_number(val)
+                if resolved != DEFAULT_HOSPITAL_ID:
+                    return resolved
+            if to_number:
+                return repo.resolve_hospital_id_for_number(to_number)
+        return DEFAULT_HOSPITAL_ID
 
     active_callback_dialer: CallbackDialerFn = callback_dialer or _default_cb_dialer
     active_details_fetcher: CallDetailsFetcherFn = call_details_fetcher or _default_details_fetcher
@@ -270,8 +339,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         sms_queue.start()
+        webhook_dispatcher.start()
         yield
         await sms_queue.stop()
+        await webhook_dispatcher.stop()
         for task in list(pending_followup_tasks):
             task.cancel()
         if pending_followup_tasks:
@@ -283,7 +354,7 @@ def create_app(
 
     app = FastAPI(
         title="Triage Central — Exotel + Sarvam + Dispatch Server",
-        version="0.10.0",
+        version="0.13.0",
         lifespan=lifespan,
     )
     manager = SessionManager(
@@ -294,27 +365,62 @@ def create_app(
     system_alerts: list[dict[str, Any]] = []
     pending_laptop_transfers: dict[str, dict[str, Any]] = {}
     pending_pstn_transfers: dict[str, str] = {}
+    started_monotonic = time.monotonic()
+    started_at_iso = datetime.now(timezone.utc).isoformat()
 
-    def _record_system_alert(source: str, detail: str, call_id: str = "") -> None:
+    def _record_system_alert(
+        source: str,
+        detail: str,
+        call_id: str = "",
+        *,
+        hospital_id: str = DEFAULT_HOSPITAL_ID,
+    ) -> None:
+        hid = hospital_id or DEFAULT_HOSPITAL_ID
         alert = {
             "source": source,
             "detail": detail,
             "call_id": call_id,
+            "hospital_id": hid,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         system_alerts.append(alert)
-        logger.error("SYSTEM ALERT [%s] call_id=%s: %s", source, call_id, detail)
+        logger.error("SYSTEM ALERT [%s] hospital=%s call_id=%s: %s", source, hid, call_id, detail)
         manager.broadcast_event({"event_type": "system.alert", **alert})
 
     sms_queue = SmsQueueService(
         settings=cfg,
         repository=repo,
         sender=sms_sender,
-        on_update=lambda sms_row: manager.broadcast_event({"event_type": "sms.updated", "sms": sms_row}),
+        on_update=lambda sms_row: manager.broadcast_event(
+            {
+                "event_type": "sms.updated",
+                "hospital_id": str(sms_row.get("hospital_id") or DEFAULT_HOSPITAL_ID),
+                "sms": sms_row,
+            }
+        ),
         on_failure=lambda sms_row: _record_system_alert(
             "sms",
             f"SMS delivery failed ({sms_row.get('template_key')}) to {sms_row.get('to_phone')}: {sms_row.get('last_error') or 'delivery error'}",
             str(sms_row.get("call_id") or ""),
+            hospital_id=str(sms_row.get("hospital_id") or DEFAULT_HOSPITAL_ID),
+        ),
+    )
+
+    webhook_dispatcher = WebhookDispatcher(
+        repository=repo,
+        sender=webhook_sender,
+        on_delivery_update=lambda del_row: manager.broadcast_event(
+            {
+                "event_type": "webhook.delivery_updated",
+                "hospital_id": str(del_row.get("hospital_id") or DEFAULT_HOSPITAL_ID),
+                "delivery": del_row,
+            }
+        ),
+        on_delivery_failure=lambda del_row: _record_system_alert(
+            "webhook",
+            f"Hospital HMS webhook delivery failed ({del_row.get('event_type')}): {del_row.get('last_error') or 'unreachable'}",
+            "",
+            hospital_id=str(del_row.get("hospital_id") or DEFAULT_HOSPITAL_ID),
         ),
     )
 
@@ -324,6 +430,7 @@ def create_app(
     app.state.repository = repo
     app.state.system_alerts = system_alerts
     app.state.sms_queue = sms_queue
+    app.state.webhook_dispatcher = webhook_dispatcher
     app.state.pending_laptop_transfers = pending_laptop_transfers
 
     async def _upload_recording_if_configured(session: CallStreamSession) -> None:
@@ -338,6 +445,7 @@ def create_app(
                 {
                     "event_type": "recording.uploaded",
                     "call_id": session.call_id,
+                    "hospital_id": session.hospital_id,
                     "cloud_audio_url": cloud_ref,
                 }
             )
@@ -353,6 +461,7 @@ def create_app(
             repo.sync_call_and_incident(
                 call_id=session.call_id,
                 phone_number=session.from_number,
+                hospital_id=session.hospital_id,
                 start_time=session.started_at,
                 status=session.state,
                 original_transcript=session.original_transcript,
@@ -370,16 +479,17 @@ def create_app(
             )
         except Exception as exc:
             msg = f"Database error: {exc}"
-            _record_system_alert("database", msg, session.call_id)
+            _record_system_alert("database", msg, session.call_id, hospital_id=session.hospital_id)
             session.flag_human_review(msg)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
         """Liveness, phase, concurrency, and live call telemetry."""
         dlt_live = is_dlt_sms_live_configured(cfg)
+        hospitals_count = len(repo.list_hospitals()) if hasattr(repo, "list_hospitals") else 1
         return {
             "status": "ok",
-            "phase": 10,
+            "phase": 14,
             "enforce_access_control": cfg.enforce_access_control,
             "followup_auto_enabled": cfg.followup_auto_enabled,
             "sarvam_configured": bool(cfg.sarvam_api_key),
@@ -389,6 +499,7 @@ def create_app(
             "exotel_flow_configured": bool(cfg.exotel_flow_id),
             "sms_mock_mode": not dlt_live,
             "database_backend": type(repo).__name__,
+            "hospitals_count": hospitals_count,
             "active_sessions": len(manager.active_sessions),
             "completed_sessions": len(manager.completed_sessions),
             "active_calls": len(manager.active_sessions),
@@ -400,8 +511,12 @@ def create_app(
         }
 
     # -----------------------------------------------------------------
-    # Dispatcher Auth & Role-Based Access Control (Phases 7 & 8)
+    # Dispatcher Auth, Multi-Hospital Tenancy & RBAC (Phases 7, 8, 11)
     # -----------------------------------------------------------------
+    ADMIN_ROLES = ("Admin", "Supervisor")
+    DISPATCH_ROLES = ("Admin", "Supervisor", "Dispatcher")
+    CREW_AND_DISPATCH_ROLES = ("Admin", "Supervisor", "Dispatcher", "AmbulanceCrew")
+
     def _extract_token(request: Request) -> str:
         auth_header = request.headers.get("Authorization", "")
         if auth_header.lower().startswith("bearer "):
@@ -418,12 +533,15 @@ def create_app(
         request: Request,
         allowed_roles: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
-        """Enforce bearer token authentication and optional role check when enabled."""
+        """Enforce bearer token authentication, role check, and strict hospital_id binding."""
         if not cfg.enforce_access_control:
+            hid = str(request.headers.get("X-Hospital-Id") or DEFAULT_HOSPITAL_ID).strip() or DEFAULT_HOSPITAL_ID
             return {
                 "sub": cfg.dispatcher_username,
                 "name": "Control Room Dispatcher",
-                "role": "Dispatcher",
+                "role": "Admin",
+                "hospital_id": hid,
+                "assigned_ambulance_id": "",
             }
         token = _extract_token(request)
         if not token:
@@ -431,6 +549,8 @@ def create_app(
         claims = verify_session_token(token, cfg.auth_secret)
         if claims is None:
             raise HTTPException(status_code=401, detail="Session expired or invalid")
+        claims.setdefault("hospital_id", DEFAULT_HOSPITAL_ID)
+        claims.setdefault("assigned_ambulance_id", "")
         if allowed_roles and claims.get("role") not in allowed_roles:
             raise HTTPException(
                 status_code=403,
@@ -438,7 +558,11 @@ def create_app(
             )
         return claims
 
-    def _authenticate_account(username: str, password: str) -> tuple[str, str, str] | None:
+    def _authenticate_account(username: str, password: str) -> dict[str, Any] | None:
+        if hasattr(repo, "authenticate_hospital_user"):
+            db_user = repo.authenticate_hospital_user(username, password)
+            if db_user is not None:
+                return db_user
         accounts = [
             (cfg.dispatcher_username, cfg.dispatcher_password, "Control Room Dispatcher", "Dispatcher"),
             (cfg.supervisor_username, cfg.supervisor_password, "Emergency Supervisor", "Supervisor"),
@@ -450,24 +574,36 @@ def create_app(
             u_ok = hmac.compare_digest(username.encode("utf-8"), expected_user.encode("utf-8"))
             p_ok = hmac.compare_digest(password.encode("utf-8"), expected_pass.encode("utf-8"))
             if u_ok and p_ok:
-                return expected_user, display_name, role
+                return {
+                    "username": expected_user,
+                    "display_name": display_name,
+                    "role": role,
+                    "hospital_id": DEFAULT_HOSPITAL_ID,
+                    "assigned_ambulance_id": "",
+                }
         return None
 
     @app.post("/auth/login")
     async def auth_login(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """Authenticate dispatcher, supervisor, or viewer credentials and issue a signed token."""
+        """Authenticate Admin, Dispatcher, AmbulanceCrew, or ReadOnly credentials and issue a signed tenant token."""
         username = str(payload.get("username") or "").strip()
         password = str(payload.get("password") or "")
         matched = _authenticate_account(username, password)
         if matched is None:
             raise HTTPException(status_code=401, detail="Invalid username or password")
 
-        matched_user, display_name, role = matched
+        matched_user = str(matched["username"])
+        display_name = str(matched["display_name"])
+        role = str(matched["role"])
+        hospital_id = str(matched.get("hospital_id") or DEFAULT_HOSPITAL_ID)
+        assigned_ambulance_id = str(matched.get("assigned_ambulance_id") or "")
         token = create_session_token(
             username=matched_user,
             display_name=display_name,
             role=role,
             secret=cfg.auth_secret,
+            hospital_id=hospital_id,
+            assigned_ambulance_id=assigned_ambulance_id,
         )
         return {
             "access_token": token,
@@ -476,12 +612,14 @@ def create_app(
                 "username": matched_user,
                 "display_name": display_name,
                 "role": role,
+                "hospital_id": hospital_id,
+                "assigned_ambulance_id": assigned_ambulance_id,
             },
         }
 
     @app.get("/auth/me")
     async def auth_me(request: Request) -> dict[str, Any]:
-        """Validate the caller's dispatcher session token and return user profile."""
+        """Validate the caller's session token and return user + hospital tenant profile."""
         token = _extract_token(request)
         if not token:
             raise HTTPException(status_code=401, detail="Authentication required")
@@ -493,6 +631,8 @@ def create_app(
                 "username": claims.get("sub", cfg.dispatcher_username),
                 "display_name": claims.get("name", "Control Room Dispatcher"),
                 "role": claims.get("role", "Dispatcher"),
+                "hospital_id": claims.get("hospital_id", DEFAULT_HOSPITAL_ID),
+                "assigned_ambulance_id": claims.get("assigned_ambulance_id", ""),
                 "exp": claims.get("exp"),
             }
         }
@@ -507,11 +647,13 @@ def create_app(
         *,
         simulated_result: FollowupCallResult | None = None,
         actor: str = "SYSTEM_FOLLOWUP",
+        hospital_id: str | None = None,
     ) -> dict[str, Any]:
         """Run or record post-dispatch arrival confirmation; raise alert on no-answer or help needed."""
-        fup = repo.get_followup(followup_id)
+        fup = repo.get_followup(followup_id, hospital_id=hospital_id)
         if fup is None:
             raise NotFoundError(f"Follow-up {followup_id} not found")
+        hid = str(fup.get("hospital_id") or hospital_id or DEFAULT_HOSPITAL_ID)
 
         if simulated_result is not None:
             result = simulated_result
@@ -524,6 +666,7 @@ def create_app(
         status, needs_alert, detail = classify_followup_outcome(result)
         updated = repo.record_followup_outcome(
             followup_id=followup_id,
+            hospital_id=hid,
             status=status,
             ambulance_arrived=result.ambulance_arrived,
             more_help_needed=result.more_help_needed,
@@ -533,31 +676,35 @@ def create_app(
         )
         if needs_alert:
             alert_msg = f"Post-dispatch follow-up alert for {fup['incident_id']} ({fup['phone_number']}): {detail}"
-            _record_system_alert("followup", alert_msg, fup["call_id"])
-            manager.broadcast_event({"event_type": "followup.alert", "followup": updated, "detail": alert_msg})
+            _record_system_alert("followup", alert_msg, fup["call_id"], hospital_id=hid)
+            manager.broadcast_event({"event_type": "followup.alert", "hospital_id": hid, "followup": updated, "detail": alert_msg})
         else:
-            manager.broadcast_event({"event_type": "followup.completed", "followup": updated})
+            manager.broadcast_event({"event_type": "followup.completed", "hospital_id": hid, "followup": updated})
         return updated
 
-    def _schedule_followup_task(incident_id: str, actor: str) -> dict[str, Any] | None:
+    def _schedule_followup_task(
+        incident_id: str,
+        actor: str,
+        hospital_id: str = DEFAULT_HOSPITAL_ID,
+    ) -> dict[str, Any] | None:
         """Create DB follow-up record and spawn background timer when auto follow-up is enabled."""
         if not cfg.followup_auto_enabled:
             return None
         try:
-            fup = repo.schedule_followup(incident_id=incident_id, actor=actor)
+            fup = repo.schedule_followup(incident_id=incident_id, hospital_id=hospital_id, actor=actor)
         except Exception as exc:
-            _record_system_alert("database", f"Failed to schedule follow-up: {exc}", incident_id)
+            _record_system_alert("database", f"Failed to schedule follow-up: {exc}", incident_id, hospital_id=hospital_id)
             return None
 
         async def _runner() -> None:
             try:
                 if cfg.followup_delay_seconds > 0:
                     await asyncio.sleep(cfg.followup_delay_seconds)
-                await _execute_followup_check(fup["id"], actor="SYSTEM_FOLLOWUP")
+                await _execute_followup_check(fup["id"], actor="SYSTEM_FOLLOWUP", hospital_id=hospital_id)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                _record_system_alert("followup", f"Background follow-up error: {exc}", fup["call_id"])
+                _record_system_alert("followup", f"Background follow-up error: {exc}", fup["call_id"], hospital_id=hospital_id)
 
         task = asyncio.create_task(_runner())
         pending_followup_tasks.add(task)
@@ -566,17 +713,21 @@ def create_app(
 
     @app.get("/alerts")
     async def list_alerts(request: Request) -> dict[str, Any]:
-        """Return active system alerts (Safety Rule 4 + Phase 8 follow-up alerts)."""
-        _require_auth(request)
-        return {"alerts": list(system_alerts)}
+        """Return active system alerts scoped strictly to caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        scoped = [a for a in system_alerts if (a.get("hospital_id") or DEFAULT_HOSPITAL_ID) == hid]
+        return {"alerts": scoped}
 
     @app.post("/alerts/clear")
     async def clear_alerts(request: Request) -> dict[str, Any]:
-        """Dismiss current runtime alerts from the dashboard banner."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
-        cleared = len(system_alerts)
-        system_alerts.clear()
-        return {"status": "cleared", "cleared_count": cleared}
+        """Dismiss current runtime alerts for caller's hospital only."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        before = len(system_alerts)
+        remaining = [a for a in system_alerts if (a.get("hospital_id") or DEFAULT_HOSPITAL_ID) != hid]
+        system_alerts[:] = remaining
+        return {"status": "cleared", "cleared_count": before - len(remaining)}
 
     @app.get("/exotel/stream-url")
     async def exotel_stream_url(request: Request) -> dict[str, str]:
@@ -587,39 +738,103 @@ def create_app(
         )
         return {"url": f"{ws_base}/ws/exotel?sample-rate={sample_rate}"}
 
-    def _resolve_connect_numbers(request: Request) -> list[str]:
+    def _resolve_connect_hospital_id(request: Request) -> str:
         call_sid = str(request.query_params.get("CallSid") or request.query_params.get("call_sid") or "").strip()
         if call_sid:
+            sess = manager.get_call(call_sid)
+            if sess:
+                return sess.hospital_id
+        for q_key in ("ForwardedFrom", "forwarded_from", "Diversion", "CallTo", "To", "to"):
+            cand = str(request.query_params.get(q_key) or "").strip()
+            if cand and hasattr(repo, "resolve_hospital_id_for_number"):
+                resolved = repo.resolve_hospital_id_for_number(cand)
+                if resolved != DEFAULT_HOSPITAL_ID:
+                    return resolved
+        to_num = str(
+            request.query_params.get("CallTo")
+            or request.query_params.get("To")
+            or request.query_params.get("to")
+            or ""
+        ).strip()
+        return _resolve_hospital_for_number(to_num)
+
+    def _hospital_desk_numbers(hospital_id: str, *, include_sip_if_active: bool = False) -> list[str]:
+        hosp = repo.get_hospital(hospital_id, include_secrets=True) if hasattr(repo, "get_hospital") else None
+        eff_cfg = _resolve_hospital_settings(hospital_id)
+        if include_sip_if_active and hosp and hosp.get("phone_mode") == "sip_pbx" and str(hosp.get("sip_pbx_uri") or "").strip():
+            raw_list = [str(hosp["sip_pbx_uri"]).strip()]
+            raw_fallback = str(hosp.get("fallback_pstn_numbers") or eff_cfg.human_agent_numbers or "")
+            raw_list.extend(n.strip() for n in raw_fallback.split(",") if n.strip())
+            return raw_list
+        raw_nums = (
+            str((hosp or {}).get("fallback_pstn_numbers") or "").strip()
+            or str((hosp or {}).get("human_agent_numbers") or "").strip()
+            or eff_cfg.human_agent_numbers
+        )
+        return [n.strip() for n in raw_nums.split(",") if n.strip()]
+
+    def _resolve_connect_numbers(request: Request, *, failover_only: bool = False) -> list[str]:
+        call_sid = str(request.query_params.get("CallSid") or request.query_params.get("call_sid") or "").strip()
+        if call_sid and not failover_only:
             chosen = pending_pstn_transfers.get(call_sid)
             if chosen:
                 return [chosen]
             sess = manager.get_call(call_sid)
             if sess and sess.transfer_target and sess.transfer_target != "LAPTOP_DISPATCHER":
                 return [n.strip() for n in sess.transfer_target.split(",") if n.strip()]
-        return [n.strip() for n in cfg.human_agent_numbers.split(",") if n.strip()]
+        hid = _resolve_connect_hospital_id(request)
+        return _hospital_desk_numbers(hid, include_sip_if_active=not failover_only)
 
     @app.get("/exotel/connect-agent", response_class=PlainTextResponse)
     async def exotel_connect_agent(request: Request) -> PlainTextResponse:
-        """Dynamic URL endpoint for Exotel Connect Dial Whom (respects selected employee target)."""
-        numbers = ",".join(_resolve_connect_numbers(request))
+        """Dynamic URL endpoint for Exotel Connect Dial Whom (routes to hospital desk phones or SIP PBX)."""
+        numbers = ",".join(_resolve_connect_numbers(request, failover_only=False))
         if not numbers:
             raise HTTPException(status_code=503, detail="HUMAN_AGENT_NUMBERS is not configured")
         return PlainTextResponse(content=numbers, status_code=200)
 
     @app.get("/exotel/connect-params")
     async def exotel_connect_params(request: Request) -> JSONResponse:
-        """Dynamic URL JSON endpoint for Exotel Connect Applet (routes to selected employee)."""
-        numbers = _resolve_connect_numbers(request)
+        """Dynamic URL JSON endpoint for Exotel Connect Applet (routes to selected employee or hospital PBX)."""
+        numbers = _resolve_connect_numbers(request, failover_only=False)
         if not numbers:
             raise HTTPException(status_code=503, detail="HUMAN_AGENT_NUMBERS is not configured")
+        hid = _resolve_connect_hospital_id(request)
+        eff_cfg = _resolve_hospital_settings(hid)
         body: dict[str, Any] = {
             "fetch_after_attempt": False,
             "destination": {"numbers": numbers},
             "record": False,
         }
-        if cfg.exotel_caller_id:
-            body["outgoing_phone_number"] = cfg.exotel_caller_id
+        if eff_cfg.exotel_caller_id:
+            body["outgoing_phone_number"] = eff_cfg.exotel_caller_id
         return JSONResponse(content=body, status_code=200)
+
+    @app.get("/exotel/failover-connect")
+    @app.post("/exotel/failover-connect", include_in_schema=False)
+    async def exotel_failover_connect(request: Request) -> JSONResponse:
+        """Failover endpoint: when forwarding or SIP StreamKit fails, connect directly to hospital desk staff."""
+        hid = _resolve_connect_hospital_id(request)
+        numbers = _resolve_connect_numbers(request, failover_only=True)
+        if not numbers:
+            raise HTTPException(status_code=503, detail="Hospital fallback staff numbers are not configured")
+        reason = str(request.query_params.get("reason") or "forwarding_or_sip_failover").strip()
+        _record_system_alert(
+            "telephony_failover",
+            f"Forwarding/SIP failover invoked ({reason}); routing directly to hospital staff {','.join(numbers)}",
+            str(request.query_params.get("CallSid") or ""),
+            hospital_id=hid,
+        )
+        return JSONResponse(
+            content={
+                "hospital_id": hid,
+                "failover": True,
+                "reason": reason,
+                "destination": {"numbers": numbers},
+                "numbers_csv": ",".join(numbers),
+            },
+            status_code=200,
+        )
 
     @app.post("/triage/evaluate")
     async def evaluate_transcript_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -667,27 +882,611 @@ def create_app(
         return temp.to_summary()
 
     # -----------------------------------------------------------------
+    # Phase 11: Multi-Hospital Tenants, RBAC & Rules Approval
+    # -----------------------------------------------------------------
+    @app.post("/hospitals")
+    async def create_hospital_tenant(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Onboard a new hospital tenant with isolated phones, keys, staff & ambulances."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="name is required")
+        try:
+            hosp = repo.create_hospital(
+                hospital_id=str(payload.get("hospital_id") or "").strip() or None,
+                name=name,
+                city=str(payload.get("city") or "Pune").strip() or "Pune",
+                address=str(payload.get("address") or ""),
+                lat=float(payload["lat"]) if payload.get("lat") is not None and str(payload.get("lat")).strip() != "" else None,
+                lon=float(payload["lon"]) if payload.get("lon") is not None and str(payload.get("lon")).strip() != "" else None,
+                phone_numbers=payload.get("phone_numbers") or [],
+                exotel_account_sid=str(payload.get("exotel_account_sid") or ""),
+                exotel_api_key=str(payload.get("exotel_api_key") or ""),
+                exotel_api_token=str(payload.get("exotel_api_token") or ""),
+                exotel_subdomain=str(payload.get("exotel_subdomain") or "api.in.exotel.com"),
+                exotel_caller_id=str(payload.get("exotel_caller_id") or ""),
+                exotel_sender_id=str(payload.get("exotel_sender_id") or ""),
+                exotel_flow_id=str(payload.get("exotel_flow_id") or ""),
+                human_agent_numbers=str(payload.get("human_agent_numbers") or ""),
+                phone_mode=str(payload.get("phone_mode") or "exotel_number"),
+                public_helpline_number=str(payload.get("public_helpline_number") or ""),
+                exotel_virtual_number=str(payload.get("exotel_virtual_number") or ""),
+                sip_pbx_uri=str(payload.get("sip_pbx_uri") or ""),
+                fallback_pstn_numbers=str(payload.get("fallback_pstn_numbers") or ""),
+                sarvam_api_key=str(payload.get("sarvam_api_key") or ""),
+                gemini_api_key=str(payload.get("gemini_api_key") or ""),
+                rules_config=payload.get("rules_config") if isinstance(payload.get("rules_config"), dict) else None,
+                actor=str(claims.get("name") or "ADMIN"),
+            )
+            created_users: list[dict[str, Any]] = []
+            if payload.get("admin_username") and payload.get("admin_password"):
+                created_users.append(
+                    repo.create_hospital_user(
+                        hospital_id=hosp["hospital_id"],
+                        username=str(payload["admin_username"]),
+                        password=str(payload["admin_password"]),
+                        display_name=str(payload.get("admin_display_name") or f"{name} Admin"),
+                        role="Admin",
+                        actor=str(claims.get("name") or "ADMIN"),
+                    )
+                )
+            for u in payload.get("staff") or []:
+                if isinstance(u, dict) and u.get("username") and u.get("password"):
+                    created_users.append(
+                        repo.create_hospital_user(
+                            hospital_id=hosp["hospital_id"],
+                            username=str(u["username"]),
+                            password=str(u["password"]),
+                            display_name=str(u.get("display_name") or u["username"]),
+                            role=str(u.get("role") or "Dispatcher"),
+                            assigned_ambulance_id=str(u.get("assigned_ambulance_id") or ""),
+                            actor=str(claims.get("name") or "ADMIN"),
+                        )
+                    )
+            created_ambulances: list[dict[str, Any]] = []
+            for a in payload.get("ambulances") or []:
+                if isinstance(a, dict) and a.get("ambulance_id") and a.get("lat") is not None and a.get("lon") is not None:
+                    created_ambulances.append(
+                        repo.add_ambulance(
+                            hospital_id=hosp["hospital_id"],
+                            ambulance_id=str(a["ambulance_id"]),
+                            unit_name=str(a.get("unit_name") or a["ambulance_id"]),
+                            vehicle_type=str(a.get("vehicle_type") or "ALS"),
+                            registration_number=str(a.get("registration_number") or ""),
+                            driver_name=str(a.get("driver_name") or ""),
+                            driver_phone=str(a.get("driver_phone") or ""),
+                            lat=float(a["lat"]),
+                            lon=float(a["lon"]),
+                            actor=str(claims.get("name") or "ADMIN"),
+                        )
+                    )
+            csv_import_res = None
+            if payload.get("patients_csv") and hasattr(repo, "import_patients_csv"):
+                csv_import_res = repo.import_patients_csv(
+                    hospital_id=hosp["hospital_id"],
+                    csv_text=str(payload["patients_csv"]),
+                    actor=str(claims.get("name") or "ADMIN"),
+                )
+            return {
+                "status": "created",
+                "hospital": hosp,
+                "users": created_users,
+                "ambulances": created_ambulances,
+                "patients_import": csv_import_res,
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/hospitals/current")
+    async def get_current_hospital(request: Request) -> dict[str, Any]:
+        """Return the authenticated caller's own hospital tenant profile, phone numbers & approvals."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        hosp = repo.get_hospital(hid, include_secrets=False)
+        if hosp is None:
+            raise HTTPException(status_code=404, detail=f"Hospital {hid} not found")
+        approvals = repo.list_rules_approvals(hid) if hasattr(repo, "list_rules_approvals") else []
+        return {"hospital": hosp, "rules_approvals": approvals}
+
+    @app.put("/hospitals/current")
+    async def update_current_hospital(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Update own hospital phone numbers, Exotel/Sarvam/Gemini keys, or rules config (Admin only)."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        target_id = str(payload.get("hospital_id") or "").strip()
+        if target_id and target_id != hid:
+            raise HTTPException(status_code=403, detail="Cannot modify another hospital's configuration")
+        allowed_fields = {
+            k: v
+            for k, v in payload.items()
+            if k
+            in {
+                "name",
+                "city",
+                "address",
+                "lat",
+                "lon",
+                "phone_numbers",
+                "exotel_account_sid",
+                "exotel_api_key",
+                "exotel_api_token",
+                "exotel_subdomain",
+                "exotel_caller_id",
+                "exotel_sender_id",
+                "exotel_flow_id",
+                "human_agent_numbers",
+                "phone_mode",
+                "public_helpline_number",
+                "exotel_virtual_number",
+                "sip_pbx_uri",
+                "fallback_pstn_numbers",
+                "sarvam_api_key",
+                "gemini_api_key",
+                "rules_config",
+            }
+        }
+        try:
+            updated = repo.update_hospital(hid, actor=str(claims.get("name") or "ADMIN"), **allowed_fields)
+            manager.broadcast_event({"event_type": "hospital.updated", "hospital_id": hid})
+            return {"status": "updated", "hospital": updated}
+        except (NotFoundError, ValueError) as exc:
+            code = 404 if isinstance(exc, NotFoundError) else 422
+            raise HTTPException(status_code=code, detail=str(exc))
+
+    @app.get("/hospitals/current/onboarding-status")
+    async def get_hospital_onboarding_status(request: Request) -> dict[str, Any]:
+        """Return Phase 12 onboarding checklist, phone wiring endpoints, and failover status."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        hosp = repo.get_hospital(hid, include_secrets=False)
+        if hosp is None:
+            raise HTTPException(status_code=404, detail=f"Hospital {hid} not found")
+        staff = repo.list_hospital_users(hid)
+        ambulances = repo.list_ambulances(hospital_id=hid)
+        patients = repo.list_patients(hospital_id=hid)
+        desk_nums = _hospital_desk_numbers(hid, include_sip_if_active=False)
+        base_http = _resolve_http_base_url(request, cfg)
+        ws_base = _resolve_ws_base_url(request, cfg)
+        mode = hosp.get("phone_mode") or "exotel_number"
+        phone_ready = bool(hosp.get("phone_numbers") or hosp.get("exotel_virtual_number") or hosp.get("public_helpline_number"))
+        if mode == "sip_pbx":
+            phone_ready = phone_ready and bool(hosp.get("sip_pbx_uri"))
+        return {
+            "hospital_id": hid,
+            "hospital": hosp,
+            "phone_mode": mode,
+            "checklist": {
+                "details_configured": bool(hosp.get("name")),
+                "phone_configured": phone_ready,
+                "failover_staff_configured": bool(desk_nums),
+                "staff_added": len(staff) >= 1,
+                "ambulances_added": len(ambulances) >= 1,
+                "patients_imported": len(patients) >= 1,
+                "rules_approved": bool(hosp.get("rules_approved")),
+            },
+            "counts": {
+                "staff": len(staff),
+                "ambulances": len(ambulances),
+                "patients": len(patients),
+            },
+            "telephony_endpoints": {
+                "exotel_stream_ws": f"{ws_base}/ws/exotel",
+                "exotel_connect_agent": f"{base_http}/exotel/connect-agent",
+                "exotel_connect_params": f"{base_http}/exotel/connect-params",
+                "exotel_failover_connect": f"{base_http}/exotel/failover-connect",
+                "failover_staff_numbers": desk_nums,
+            },
+        }
+
+    @app.post("/hospitals/current/test-call")
+    async def run_hospital_onboarding_test_call(
+        request: Request,
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Verify end-to-end onboarding routing, caller-ID preservation, queue visibility & failover without code changes."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        hosp = repo.get_hospital(hid, include_secrets=True)
+        if hosp is None:
+            raise HTTPException(status_code=404, detail=f"Hospital {hid} not found")
+        body = payload or {}
+        mode = str(body.get("phone_mode") or hosp.get("phone_mode") or "exotel_number")
+        caller_phone = str(body.get("caller_phone") or "+919820099888").strip()
+        dialled_number = str(
+            body.get("dialled_number")
+            or hosp.get("public_helpline_number")
+            or hosp.get("exotel_virtual_number")
+            or (hosp.get("phone_numbers") or [""])[0]
+            or "112"
+        ).strip()
+
+        custom_params: dict[str, Any] = {
+            "phone_mode": mode,
+            "original_caller": caller_phone,
+            "dialled_number": dialled_number,
+        }
+        if mode == "call_forwarding" and hosp.get("public_helpline_number"):
+            custom_params["ForwardedFrom"] = hosp["public_helpline_number"]
+            custom_params["Diversion"] = hosp["public_helpline_number"]
+        elif mode == "sip_pbx" and hosp.get("sip_pbx_uri"):
+            custom_params["sip_pbx_uri"] = hosp["sip_pbx_uri"]
+
+        routed_hid = _resolve_hospital_for_number(dialled_number, custom_params)
+        test_call_id = f"onboard-{uuid.uuid4().hex[:8]}"
+        sess = manager.create_session(sample_rate=cfg.default_sample_rate, hospital_id=routed_hid)
+        start_evt = StartEvent(
+            event="start",
+            stream_sid=f"onb-stream-{uuid.uuid4().hex[:8]}",
+            start={
+                "stream_sid": f"onb-stream-{uuid.uuid4().hex[:8]}",
+                "call_sid": test_call_id,
+                "account_sid": hosp.get("exotel_account_sid") or "onboarding-check",
+                "from": str(body.get("trunk_from") or caller_phone),
+                "to": str(hosp.get("exotel_virtual_number") or dialled_number),
+                "custom_parameters": custom_params,
+                "media_format": {"encoding": "slin", "sample_rate": cfg.default_sample_rate, "bit_rate": 16},
+            },
+        )
+        sess = manager.bind_call_id(sess, start_evt)
+        sess.handle_transcript_update(
+            TranscriptUpdate(
+                event_type="transcript.final",
+                original_text=str(body.get("transcript") or "Onboarding verification call: patient unconscious after accident"),
+                english_text=str(body.get("transcript") or "Onboarding verification call: patient unconscious after accident"),
+                language_code="en-IN",
+                is_final=True,
+                language_confidence=0.96,
+            )
+        )
+        manager.complete_session(sess, abrupt=False, transferred=False)
+        _sync_session_to_db(sess)
+        failover_targets = _hospital_desk_numbers(routed_hid, include_sip_if_active=False)
+        return {
+            "status": "passed",
+            "routed_hospital_id": routed_hid,
+            "expected_hospital_id": hid,
+            "routing_matched": routed_hid == hid,
+            "preserved_caller_number": sess.from_number,
+            "caller_number_preserved": sess.from_number == caller_phone,
+            "phone_mode": mode,
+            "failover_staff_numbers": failover_targets,
+            "call_id": sess.call_id,
+            "incident": _repo_get_incident(sess.call_id, hospital_id=routed_hid),
+        }
+
+    @app.get("/hospitals/current/staff")
+    async def list_current_hospital_staff(request: Request) -> dict[str, Any]:
+        """List Admin, Dispatcher, AmbulanceCrew & ReadOnly users for caller's hospital only."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        users = repo.list_hospital_users(hid)
+        return {"hospital_id": hid, "count": len(users), "staff": users}
+
+    @app.post("/hospitals/current/staff")
+    async def create_current_hospital_staff(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Create a staff account (Admin, Dispatcher, AmbulanceCrew, ReadOnly) inside caller's hospital."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        target_id = str(payload.get("hospital_id") or "").strip()
+        if target_id and target_id != hid:
+            raise HTTPException(status_code=403, detail="Cannot create users for another hospital")
+        username = str(payload.get("username") or "").strip()
+        password = str(payload.get("password") or "")
+        role = str(payload.get("role") or "Dispatcher").strip()
+        if not username or not password:
+            raise HTTPException(status_code=422, detail="username and password are required")
+        if role not in SUPPORTED_ROLES:
+            raise HTTPException(status_code=422, detail=f"role must be one of {', '.join(SUPPORTED_ROLES)}")
+        try:
+            user = repo.create_hospital_user(
+                hospital_id=hid,
+                username=username,
+                password=password,
+                display_name=str(payload.get("display_name") or username),
+                role=role,
+                assigned_ambulance_id=str(payload.get("assigned_ambulance_id") or ""),
+                actor=str(claims.get("name") or "ADMIN"),
+            )
+            return {"status": "created", "user": user}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/hospitals/current/rules-approval")
+    async def list_current_hospital_rules_approval(request: Request) -> dict[str, Any]:
+        """List rules approvals for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        approvals = repo.list_rules_approvals(hid)
+        return {"hospital_id": hid, "count": len(approvals), "approvals": approvals}
+
+    @app.post("/hospitals/current/rules-approval")
+    async def record_current_hospital_rules_approval(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Record hospital clinician sign-off on triage scoring rules & follow-up settings."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        approved_by = str(payload.get("approved_by") or claims.get("name") or "").strip()
+        if not approved_by:
+            raise HTTPException(status_code=422, detail="approved_by is required")
+        approval = repo.record_rules_approval(
+            hospital_id=hid,
+            approved_by=approved_by,
+            clinical_reviewer=str(payload.get("clinical_reviewer") or approved_by),
+            followup_interval_seconds=int(payload.get("followup_interval_seconds") or cfg.followup_delay_seconds or 600),
+            rules_version=str(payload.get("rules_version") or "v1"),
+            notes=str(payload.get("notes") or ""),
+        )
+        if isinstance(payload.get("rules_config"), dict):
+            repo.update_hospital(hid, actor=approved_by, rules_config=payload["rules_config"])
+        return {"status": "approved", "approval": approval}
+
+    @app.post("/ambulances")
+    async def create_hospital_ambulance(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Register an ambulance unit (with registration number, driver details & GPS) for caller's hospital."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        amb_id = str(payload.get("ambulance_id") or "").strip()
+        if not amb_id or payload.get("lat") is None or payload.get("lon") is None:
+            raise HTTPException(status_code=422, detail="ambulance_id, lat, and lon are required")
+        try:
+            amb = repo.add_ambulance(
+                hospital_id=hid,
+                ambulance_id=amb_id,
+                unit_name=str(payload.get("unit_name") or amb_id),
+                vehicle_type=str(payload.get("vehicle_type") or "ALS"),
+                registration_number=str(payload.get("registration_number") or ""),
+                driver_name=str(payload.get("driver_name") or ""),
+                driver_phone=str(payload.get("driver_phone") or ""),
+                lat=float(payload["lat"]),
+                lon=float(payload["lon"]),
+                actor=str(claims.get("name") or "ADMIN"),
+            )
+            manager.broadcast_event({"event_type": "fleet.updated", "hospital_id": hid, "ambulance_id": amb_id})
+            return {"status": "created", "ambulance": amb}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.put("/ambulances/{ambulance_id}")
+    async def update_hospital_ambulance(
+        request: Request,
+        ambulance_id: str,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Update ambulance registration plate, driver details, or coordinates."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        try:
+            amb = repo.update_ambulance_details(
+                ambulance_id,
+                hospital_id=hid,
+                actor=str(claims.get("name") or "ADMIN"),
+                **payload,
+            )
+            manager.broadcast_event({"event_type": "fleet.updated", "hospital_id": hid, "ambulance_id": ambulance_id})
+            return {"status": "updated", "ambulance": amb}
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.put("/ambulances/{ambulance_id}/location")
+    async def update_ambulance_live_location(
+        request: Request,
+        ambulance_id: str,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Update an ambulance's live GPS location and push real-time map updates."""
+        claims = _require_auth(request, CREW_AND_DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        if payload.get("lat") is None or payload.get("lon") is None:
+            raise HTTPException(status_code=422, detail="lat and lon are required")
+        try:
+            amb = repo.update_ambulance_location(
+                ambulance_id,
+                lat=float(payload["lat"]),
+                lon=float(payload["lon"]),
+                hospital_id=hid,
+                actor=str(claims.get("name") or "GPS_TRACKER"),
+            )
+            manager.broadcast_event({"event_type": "fleet.updated", "hospital_id": hid, "ambulance": amb})
+            return {"status": "location_updated", "ambulance": amb}
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/track-ambulance/{token}", response_class=HTMLResponse, include_in_schema=False)
+    async def ambulance_crew_gps_page(token: str) -> HTMLResponse:
+        """Serve live browser GPS beacon page for an ambulance driver/crew."""
+        amb = repo.get_ambulance_by_token(token)
+        if amb is None:
+            raise HTTPException(status_code=404, detail="Invalid ambulance tracking token")
+        html = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Live GPS Tracker — {amb['id']}</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;max-width:480px;margin:2rem auto;padding:1rem}}
+.card{{background:#111827;border:1px solid #334155;border-radius:12px;padding:1.25rem}}
+button{{background:#22c55e;color:#052e16;border:none;padding:.75rem 1rem;border-radius:8px;font-weight:700;width:100%;cursor:pointer}}</style></head>
+<body><div class="card">
+<h2>Ambulance GPS Beacon: {amb['id']}</h2>
+<p><strong>Unit:</strong> {amb['unit_name']} &bull; <strong>Reg:</strong> {amb.get('registration_number') or 'N/A'}</p>
+<p><strong>Driver:</strong> {amb.get('driver_name') or 'Crew'} ({amb.get('driver_phone') or 'N/A'})</p>
+<p id="coords">Current: {amb['lat']}, {amb['lon']}</p>
+<button onclick="sendGps()">Share My Live GPS Location Now</button>
+<p id="msg" style="color:#86efac"></p>
+<script>
+async function sendGps() {{
+  if (!navigator.geolocation) {{ document.getElementById('msg').textContent = 'GPS unavailable'; return; }}
+  navigator.geolocation.getCurrentPosition(async (pos) => {{
+    const r = await fetch('/track-ambulance/{token}', {{
+      method:'POST', headers:{{'Content-Type':'application/json'}},
+      body: JSON.stringify({{lat: pos.coords.latitude, lon: pos.coords.longitude}})
+    }});
+    const d = await r.json();
+    document.getElementById('coords').textContent = 'Current: ' + d.ambulance.lat + ', ' + d.ambulance.lon;
+    document.getElementById('msg').textContent = 'Live location updated on hospital dispatch map!';
+  }});
+}}
+</script></div></body></html>"""
+        return HTMLResponse(content=html, status_code=200)
+
+    @app.post("/track-ambulance/{token}", include_in_schema=False)
+    async def submit_ambulance_gps_by_token(token: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Receive live GPS ping from an ambulance crew's tracking token."""
+        amb = repo.get_ambulance_by_token(token)
+        if amb is None:
+            raise HTTPException(status_code=404, detail="Invalid ambulance tracking token")
+        if payload.get("lat") is None or payload.get("lon") is None:
+            raise HTTPException(status_code=422, detail="lat and lon are required")
+        updated = repo.update_ambulance_location(
+            amb["id"],
+            lat=float(payload["lat"]),
+            lon=float(payload["lon"]),
+            hospital_id=amb["hospital_id"],
+            actor="CREW_GPS_LINK",
+        )
+        manager.broadcast_event({"event_type": "fleet.updated", "hospital_id": amb["hospital_id"], "ambulance": updated})
+        return {"status": "location_updated", "ambulance": updated}
+
+    @app.post("/ambulances/{ambulance_id}/call-driver")
+    async def call_ambulance_driver_from_monitor(
+        request: Request,
+        ambulance_id: str,
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Place a call from the hospital monitor directly to the ambulance driver/crew."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        amb = repo.get_ambulance(ambulance_id, hospital_id=hid)
+        if amb is None:
+            raise HTTPException(status_code=404, detail=f"Ambulance {ambulance_id} not found")
+        body = payload or {}
+        driver_phone = str(body.get("driver_phone") or amb.get("driver_phone") or "").strip()
+        if not driver_phone:
+            raise HTTPException(status_code=422, detail="Driver phone number is not set on this ambulance")
+        eff_cfg = _resolve_hospital_settings(hid)
+        from_phone = str(body.get("from_phone") or "").strip()
+        dial_res = await dial_ambulance_driver(
+            eff_cfg,
+            to_driver_phone=driver_phone,
+            from_monitor_phone=from_phone,
+            ambulance_id=ambulance_id,
+        )
+        if not dial_res.ok:
+            raise HTTPException(status_code=502, detail=dial_res.error or "Failed to initiate driver call")
+        return {
+            "status": dial_res.status,
+            "mode": dial_res.mode,
+            "exotel_call_sid": dial_res.exotel_call_sid,
+            "ambulance_id": ambulance_id,
+            "driver_name": amb.get("driver_name") or "",
+            "driver_phone": driver_phone,
+        }
+
+    @app.get("/hospitals/current/employees")
+    async def list_hospital_directory_employees(request: Request, include_inactive: bool = True) -> dict[str, Any]:
+        """List call-forwarding employees registered for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        employees = repo.list_hospital_employees(hospital_id=hid, include_inactive=include_inactive)
+        return {"hospital_id": hid, "count": len(employees), "employees": employees}
+
+    @app.post("/hospitals/current/employees")
+    async def add_hospital_directory_employee(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Register an employee phone target to which incoming calls can be forwarded."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        try:
+            emp = repo.create_hospital_employee(
+                hospital_id=hid,
+                name=str(payload.get("name") or ""),
+                phone_number=str(payload.get("phone_number") or ""),
+                role_title=str(payload.get("role_title") or "Duty Officer"),
+                department=str(payload.get("department") or "Emergency"),
+                active=bool(payload.get("active", True)),
+                actor=str(claims.get("name") or "ADMIN"),
+            )
+            return {"status": "created", "employee": emp}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.patch("/hospitals/current/employees/{employee_id}")
+    async def update_hospital_directory_employee(
+        request: Request,
+        employee_id: str,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Toggle active status or update an employee's forwarding number."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        try:
+            emp = repo.update_hospital_employee(
+                employee_id,
+                hospital_id=hid,
+                active=payload.get("active"),
+                name=payload.get("name"),
+                phone_number=payload.get("phone_number"),
+                role_title=payload.get("role_title"),
+                actor=str(claims.get("name") or "ADMIN"),
+            )
+            return {"status": "updated", "employee": emp}
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.delete("/hospitals/current/employees/{employee_id}")
+    async def remove_hospital_directory_employee(request: Request, employee_id: str) -> dict[str, Any]:
+        """Remove an employee from the hospital forwarding directory."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        deleted = repo.delete_hospital_employee(employee_id, hospital_id=hid, actor=str(claims.get("name") or "ADMIN"))
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Employee not found")
+        return {"status": "deleted", "employee_id": employee_id}
+
+    @app.get("/hospitals/current/database-overview")
+    async def get_hospital_database_explorer(request: Request) -> dict[str, Any]:
+        """Return a clear, tenant-scoped view of all database tables for the Hospital Details window."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        return repo.get_hospital_database_overview(hospital_id=hid)
+
+    # -----------------------------------------------------------------
     # Phase 6: Location Sharing, Priority Queue, Ambulances & Dispatch
     # -----------------------------------------------------------------
     @app.get("/queue")
     async def get_priority_queue(request: Request, include_dispatched: bool = False) -> dict[str, Any]:
-        """Return prioritized emergency queue (medical score separate from wait time)."""
-        _require_auth(request)
+        """Return prioritized emergency queue strictly for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         try:
-            items = repo.list_queue(include_dispatched=include_dispatched)
-            return {"count": len(items), "items": items}
+            items = repo.list_queue(include_dispatched=include_dispatched, hospital_id=hid)
+            return {"count": len(items), "hospital_id": hid, "items": items}
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     @app.get("/incidents/{incident_id}")
     async def get_incident_detail(request: Request, incident_id: str) -> dict[str, Any]:
-        """Retrieve an incident with nearest free ambulance suggestion."""
-        _require_auth(request)
+        """Retrieve an incident with nearest free ambulance suggestion (same hospital only)."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         try:
-            inc = repo.get_incident(incident_id)
+            inc = repo.get_incident(incident_id, hospital_id=hid)
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
         if inc is None:
             raise HTTPException(status_code=404, detail="Incident not found")
@@ -696,11 +1495,12 @@ def create_app(
     @app.post("/calls/{call_id}/location-link")
     async def send_caller_location_link(request: Request, call_id: str) -> dict[str, Any]:
         """Generate a location-sharing link and SMS it to the caller."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         try:
-            inc = repo.get_incident(call_id)
+            inc = repo.get_incident(call_id, hospital_id=hid)
         except Exception as exc:
-            _record_system_alert("database", str(exc), call_id)
+            _record_system_alert("database", str(exc), call_id, hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
         if inc is None:
             raise HTTPException(status_code=404, detail="Call/incident not found")
@@ -708,17 +1508,18 @@ def create_app(
         phone = inc.get("phone_number", "")
         base_url = _resolve_http_base_url(request, cfg)
         try:
-            tok_info = repo.create_location_token(call_id=inc["call_id"], sms_status="pending")
+            tok_info = repo.create_location_token(call_id=inc["call_id"], sms_status="pending", hospital_id=hid)
         except Exception as exc:
-            _record_system_alert("database", str(exc), call_id)
+            _record_system_alert("database", str(exc), call_id, hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
         share_url = f"{base_url}/share-location/{tok_info['token']}"
-        sms_result = await send_location_sms(cfg, to_phone=phone, share_url=share_url)
+        sms_result = await send_location_sms(_resolve_hospital_settings(hid), to_phone=phone, share_url=share_url)
         return {
             "token": tok_info["token"],
             "call_id": inc["call_id"],
             "incident_id": inc["incident_id"],
+            "hospital_id": hid,
             "phone_number": phone,
             "share_url": share_url,
             "sms_status": sms_result["sms_status"],
@@ -732,10 +1533,11 @@ def create_app(
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
         """Create a private expiring tracking link (/track/{token}) for the caller."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         ttl_seconds = int((payload or {}).get("ttl_seconds") or 3600)
         try:
-            tok = repo.create_tracking_token(incident_id=incident_id, ttl_seconds=ttl_seconds)
+            tok = repo.create_tracking_token(incident_id=incident_id, ttl_seconds=ttl_seconds, hospital_id=hid)
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         base_url = _resolve_http_base_url(request, cfg)
@@ -811,7 +1613,8 @@ def create_app(
         payload: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
         """Require human confirmation before cancelling an ambulance request (Spec Page 5)."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         dispatcher_name = str(payload.get("dispatcher_name") or claims.get("name") or "").strip()
         reason = str(payload.get("reason") or "Caller reported own transport — dispatcher confirmed").strip()
         if not dispatcher_name:
@@ -820,6 +1623,7 @@ def create_app(
             updated = repo.set_confirmation_state(
                 incident_id=incident_id,
                 confirmation_state="CANCELLED_BY_DISPATCHER",
+                hospital_id=hid,
                 actor=dispatcher_name,
                 reason=reason,
             )
@@ -833,14 +1637,15 @@ def create_app(
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
         """Re-compute queue order, ETA ranges, 108/partner escalations, and optional ETA-change SMS."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         notify_sms = bool((payload or {}).get("notify_sms", False))
         actor = str(claims.get("name") or "DISPATCHER")
         base_url = _resolve_http_base_url(request, cfg)
-        items = repo.list_queue(include_dispatched=False)
+        items = repo.list_queue(include_dispatched=False, hospital_id=hid)
         escalated = [i for i in items if i.get("escalate_108")]
         for item in escalated:
-            _record_system_alert("escalation_108", item.get("escalation_reason", "Escalate to 108"), item["call_id"])
+            _record_system_alert("escalation_108", item.get("escalation_reason", "Escalate to 108"), item["call_id"], hospital_id=hid)
 
         eta_sms_jobs: list[dict[str, Any]] = []
         for item in items:
@@ -849,7 +1654,7 @@ def create_app(
             if hasattr(repo, "update_incident_eta_range") and new_range and new_range != old_range:
                 repo.update_incident_eta_range(item["incident_id"], new_range)
                 if notify_sms and old_range and item.get("phone_number") and hasattr(repo, "create_sms_message"):
-                    tok = repo.create_tracking_token(incident_id=item["incident_id"], ttl_seconds=3600)
+                    tok = repo.create_tracking_token(incident_id=item["incident_id"], ttl_seconds=3600, hospital_id=hid)
                     eta_sms_jobs.append(
                         sms_queue.enqueue(
                             to_phone=item["phone_number"],
@@ -857,11 +1662,13 @@ def create_app(
                             context={"range": new_range, "link": f"{base_url}/track/{tok['token']}"},
                             incident_id=item["incident_id"],
                             call_id=item["call_id"],
+                            hospital_id=hid,
                             actor=actor,
                         )
                     )
         return {
             "count": len(items),
+            "hospital_id": hid,
             "escalated_108_count": len(escalated),
             "eta_sms_queued": len(eta_sms_jobs),
             "items": items,
@@ -873,7 +1680,7 @@ def create_app(
         tok = repo.get_location_token(token)
         if tok is None:
             raise HTTPException(status_code=404, detail="Invalid or expired location link")
-        inc = repo.get_incident(tok["incident_id"]) or {}
+        inc = repo.get_incident(tok["incident_id"], hospital_id=tok.get("hospital_id") or DEFAULT_HOSPITAL_ID) or {}
         html = _build_location_share_html(token, tok["call_id"], inc.get("landmark", ""))
         return HTMLResponse(content=html, status_code=200)
 
@@ -903,8 +1710,9 @@ def create_app(
         incident_id: str,
         payload: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
-        """Allow manual dispatcher entry of coordinates, address, or landmark."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        """Allow dispatcher or ambulance crew entry of coordinates, address, or landmark (own hospital only)."""
+        claims = _require_auth(request, CREW_AND_DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         lat = float(payload["lat"]) if payload.get("lat") is not None else None
         lon = float(payload["lon"]) if payload.get("lon") is not None else None
         location_text = str(payload.get("location_text") or "")
@@ -920,12 +1728,13 @@ def create_app(
                 landmark=landmark,
                 location_source=source,
                 actor=actor,
+                hospital_id=hid,
             )
             return {"status": "location_updated", "incident": updated}
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     @app.post("/incidents/{incident_id}/dispatch")
@@ -935,7 +1744,8 @@ def create_app(
         payload: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
         """Confirm ambulance dispatch (Safety Rule 2) and schedule post-dispatch follow-up."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         dispatcher_name = str(payload.get("dispatcher_name") or "").strip()
         ambulance_id = str(payload.get("ambulance_id") or "").strip()
         reason = str(payload.get("reason") or "Dispatcher confirmed nearest free ambulance")
@@ -950,14 +1760,15 @@ def create_app(
                 ambulance_id=ambulance_id,
                 dispatcher_name=dispatcher_name,
                 reason=reason,
+                hospital_id=hid,
             )
-            fup = _schedule_followup_task(incident_id, actor=dispatcher_name)
+            fup = _schedule_followup_task(incident_id, actor=dispatcher_name, hospital_id=hid)
             if fup is not None:
                 dispatch_res["followup"] = fup
             if hasattr(repo, "create_sms_message") and hasattr(repo, "create_tracking_token"):
-                inc_info = repo.get_incident(incident_id)
+                inc_info = repo.get_incident(incident_id, hospital_id=hid)
                 if inc_info and inc_info.get("phone_number"):
-                    tok = repo.create_tracking_token(incident_id=inc_info["incident_id"], ttl_seconds=3600)
+                    tok = repo.create_tracking_token(incident_id=inc_info["incident_id"], ttl_seconds=3600, hospital_id=hid)
                     base_url = _resolve_http_base_url(request, cfg)
                     amb = dispatch_res.get("ambulance") or {}
                     eta_min = None
@@ -970,15 +1781,30 @@ def create_app(
                         context={"range": eta_str, "link": f"{base_url}/track/{tok['token']}"},
                         incident_id=inc_info["incident_id"],
                         call_id=inc_info["call_id"],
+                        hospital_id=hid,
                         actor=dispatcher_name,
                     )
+            try:
+                dispatch_res["webhook_deliveries"] = webhook_dispatcher.emit_event(
+                    hospital_id=hid,
+                    event_type="dispatch.confirmed",
+                    payload={
+                        "incident_id": incident_id,
+                        "ambulance": dispatch_res.get("ambulance"),
+                        "incident": dispatch_res.get("incident"),
+                        "dispatcher_name": dispatcher_name,
+                        "reason": reason,
+                    },
+                )
+            except Exception as wh_exc:
+                logger.warning("Non-blocking webhook enqueue failed during dispatch: %s", wh_exc)
             return dispatch_res
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except (AmbulanceAlreadyAssignedError, IncidentAlreadyDispatchedError) as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     @app.post("/incidents/{incident_id}/override")
@@ -988,7 +1814,8 @@ def create_app(
         payload: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
         """Human dispatcher urgency score override with mandatory audit reason."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         dispatcher_name = str(payload.get("dispatcher_name") or claims.get("name") or "").strip()
         reason = str(payload.get("reason") or "").strip()
         if payload.get("new_score") is None:
@@ -1001,33 +1828,52 @@ def create_app(
                 new_score=int(payload["new_score"]),
                 dispatcher_name=dispatcher_name,
                 reason=reason,
+                hospital_id=hid,
             )
+            try:
+                webhook_dispatcher.emit_event(
+                    hospital_id=hid,
+                    event_type="incident.score_overridden",
+                    payload={"incident_id": incident_id, "new_score": int(payload["new_score"]), "incident": updated},
+                )
+            except Exception:
+                pass
             return {"status": "overridden", "incident": updated}
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     @app.get("/ambulances")
     async def list_ambulances(request: Request) -> dict[str, Any]:
-        """List all ambulances with coordinates, availability, and assigned incident."""
-        _require_auth(request)
+        """List ambulances belonging strictly to the caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         try:
-            items = repo.list_ambulances()
-            return {"count": len(items), "ambulances": items}
+            items = repo.list_ambulances(hospital_id=hid)
+            return {"count": len(items), "hospital_id": hid, "ambulances": items}
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     @app.post("/ambulances/release-all")
     async def release_all_ambulances_endpoint(request: Request) -> dict[str, Any]:
-        """Reset all ambulances back to available status."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        """Reset ambulances belonging to caller's hospital back to available status."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         actor = str(claims.get("name") or "DISPATCHER")
-        items = repo.release_all_ambulances(actor=actor)
-        manager.broadcast_event({"event_type": "fleet.updated"})
-        return {"status": "released_all", "count": len(items), "ambulances": items}
+        items = repo.release_all_ambulances(actor=actor, hospital_id=hid)
+        manager.broadcast_event({"event_type": "fleet.updated", "hospital_id": hid})
+        try:
+            webhook_dispatcher.emit_event(
+                hospital_id=hid,
+                event_type="ambulance.released_all",
+                payload={"count": len(items), "ambulances": items},
+            )
+        except Exception:
+            pass
+        return {"status": "released_all", "hospital_id": hid, "count": len(items), "ambulances": items}
 
     @app.post("/ambulances/{ambulance_id}/release")
     async def release_single_ambulance_endpoint(
@@ -1035,13 +1881,25 @@ def create_app(
         ambulance_id: str,
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
-        """Mark a dispatched ambulance available again after completing its trip."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        """Mark a dispatched ambulance available again after completing its trip (Dispatcher or AmbulanceCrew)."""
+        claims = _require_auth(request, CREW_AND_DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        assigned_unit = str(claims.get("assigned_ambulance_id") or "").strip()
+        if claims.get("role") == "AmbulanceCrew" and assigned_unit and assigned_unit != ambulance_id:
+            raise HTTPException(status_code=403, detail=f"AmbulanceCrew can only update assigned unit {assigned_unit}")
         actor = str(claims.get("name") or "DISPATCHER")
         reason = str((payload or {}).get("reason") or "Trip completed / ambulance returned to available duty")
         try:
-            amb = repo.release_ambulance(ambulance_id, actor=actor, reason=reason)
-            manager.broadcast_event({"event_type": "fleet.updated", "ambulance_id": ambulance_id})
+            amb = repo.release_ambulance(ambulance_id, actor=actor, reason=reason, hospital_id=hid)
+            manager.broadcast_event({"event_type": "fleet.updated", "hospital_id": hid, "ambulance_id": ambulance_id})
+            try:
+                webhook_dispatcher.emit_event(
+                    hospital_id=hid,
+                    event_type="ambulance.released",
+                    payload={"ambulance_id": ambulance_id, "ambulance": amb, "reason": reason},
+                )
+            except Exception:
+                pass
             return {"status": "released", "ambulance": amb}
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -1051,25 +1909,30 @@ def create_app(
         request: Request,
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
-        """Clear simulated/demo calls or all calls from DB + in-memory session registry."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
+        """Clear simulated/demo calls or all calls strictly within caller's hospital."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         mode = str((payload or {}).get("mode") or "demo").strip().lower()
         if mode not in ("demo", "all"):
             raise HTTPException(status_code=422, detail="mode must be 'demo' or 'all'")
 
-        result = repo.clear_calls(mode=mode)
+        result = repo.clear_calls(mode=mode, hospital_id=hid)
         if mode == "all":
-            manager.calls_by_id.clear()
-            manager.completed_sessions.clear()
-            manager.active_sessions.clear()
-            pending_laptop_transfers.clear()
-            pending_pstn_transfers.clear()
-            system_alerts.clear()
+            target_ids = [cid for cid, s in list(manager.calls_by_id.items()) if s.hospital_id == hid]
+            for cid in target_ids:
+                pending_laptop_transfers.pop(cid, None)
+                pending_pstn_transfers.pop(cid, None)
+                sess = manager.calls_by_id.pop(cid, None)
+                if sess is not None:
+                    manager.active_sessions.pop(sess.session_id, None)
+                    if sess in manager.completed_sessions:
+                        manager.completed_sessions.remove(sess)
+            system_alerts[:] = [a for a in system_alerts if (a.get("hospital_id") or DEFAULT_HOSPITAL_ID) != hid]
         else:
             demo_ids = [
                 cid
                 for cid, s in list(manager.calls_by_id.items())
-                if cid.startswith(("sim-", "CA", "mic-")) or s.from_number.startswith("+919000")
+                if s.hospital_id == hid and (cid.startswith(("sim-", "CA", "mic-")) or s.from_number.startswith("+919000"))
             ]
             for cid in demo_ids:
                 pending_laptop_transfers.pop(cid, None)
@@ -1080,41 +1943,45 @@ def create_app(
                     if sess in manager.completed_sessions:
                         manager.completed_sessions.remove(sess)
 
-        manager.broadcast_event({"event_type": "queue.cleared", "mode": mode})
-        return {"status": "cleared", "mode": mode, **result}
+        manager.broadcast_event({"event_type": "queue.cleared", "hospital_id": hid, "mode": mode})
+        return {"status": "cleared", "hospital_id": hid, "mode": mode, **result}
 
     @app.post("/admin/clear-logs")
     async def admin_clear_logs(request: Request) -> dict[str, Any]:
-        """Clear audit log rows and runtime alert banner entries."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
-        deleted_logs = repo.clear_audit_logs()
-        cleared_alerts = len(system_alerts)
-        system_alerts.clear()
-        return {"status": "cleared", "deleted_logs": deleted_logs, "cleared_alerts": cleared_alerts}
+        """Clear audit log rows and runtime alert banner entries for caller's hospital only."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        deleted_logs = repo.clear_audit_logs(hospital_id=hid)
+        before_alerts = len(system_alerts)
+        system_alerts[:] = [a for a in system_alerts if (a.get("hospital_id") or DEFAULT_HOSPITAL_ID) != hid]
+        return {"status": "cleared", "hospital_id": hid, "deleted_logs": deleted_logs, "cleared_alerts": before_alerts - len(system_alerts)}
 
     @app.delete("/calls/{call_id}")
     async def delete_single_call(request: Request, call_id: str) -> dict[str, Any]:
-        """Delete a single call/incident from queue and DB."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
-        sess = manager.calls_by_id.pop(call_id, None)
-        if sess is not None:
-            manager.active_sessions.pop(sess.session_id, None)
-            if sess in manager.completed_sessions:
-                manager.completed_sessions.remove(sess)
-        deleted = repo.delete_call(call_id)
-        if not deleted and sess is None:
+        """Delete a single call/incident from caller's hospital queue and DB."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        existing_sess = manager.get_call(call_id, hospital_id=hid)
+        deleted = repo.delete_call(call_id, hospital_id=hid)
+        if not deleted and existing_sess is None:
             raise HTTPException(status_code=404, detail="Call not found")
-        manager.broadcast_event({"event_type": "queue.cleared", "call_id": call_id})
+        if existing_sess is not None:
+            manager.calls_by_id.pop(call_id, None)
+            manager.active_sessions.pop(existing_sess.session_id, None)
+            if existing_sess in manager.completed_sessions:
+                manager.completed_sessions.remove(existing_sess)
+        manager.broadcast_event({"event_type": "queue.cleared", "hospital_id": hid, "call_id": call_id})
         return {"status": "deleted", "call_id": call_id}
 
     @app.get("/patients")
     async def list_patients(request: Request) -> dict[str, Any]:
-        """List synthetic patients."""
-        _require_auth(request)
+        """List synthetic/VIP patients belonging strictly to caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         try:
-            return {"patients": repo.list_patients()}
+            return {"hospital_id": hid, "patients": repo.list_patients(hospital_id=hid)}
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     @app.post("/patients")
@@ -1122,26 +1989,553 @@ def create_app(
         request: Request,
         payload: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
-        """Create or update a synthetic patient (including priority_flag tie-breaker)."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
+        """Create or update a patient (VIP tie-breaker flag scoped per hospital)."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         phone = str(payload.get("phone_number") or "").strip()
         if not phone:
             raise HTTPException(status_code=422, detail="phone_number is required")
         patient = repo.upsert_patient(
             phone,
+            hospital_id=hid,
             name=str(payload.get("name") or "Synthetic Caller"),
             priority_flag=bool(payload.get("priority_flag", False)),
         )
         return {"patient": patient}
 
+    @app.post("/patients/import-csv")
+    async def import_patients_csv_endpoint(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Bulk-import registered patients (with VIP priority flag) from CSV into caller's hospital."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        csv_text = str(payload.get("csv_text") or "").strip()
+        if not csv_text:
+            raise HTTPException(status_code=422, detail="csv_text is required")
+        try:
+            return repo.import_patients_csv(
+                hospital_id=hid,
+                csv_text=csv_text,
+                actor=str(claims.get("name") or "ADMIN"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    # -----------------------------------------------------------------
+    # Phase 13: Hospital System Integration REST API, Signed Webhooks & CSV Sync
+    # -----------------------------------------------------------------
+    @app.get("/api/v1/integration/docs", tags=["Phase 13: Hospital Integration API"])
+    async def get_integration_api_docs(request: Request) -> dict[str, Any]:
+        """Return integration specification, HMAC webhook verification rules, and OpenAPI schema URL."""
+        base_url = _resolve_http_base_url(request, cfg)
+        return {
+            "version": "v1",
+            "openapi_url": f"{base_url}/openapi.json",
+            "swagger_docs_url": f"{base_url}/docs",
+            "webhook_signing": {
+                "algorithm": "HMAC-SHA256",
+                "headers": [
+                    "X-Triage-Event",
+                    "X-Triage-Hospital-Id",
+                    "X-Triage-Delivery-Id",
+                    "X-Triage-Timestamp",
+                    "X-Triage-Signature",
+                ],
+                "signature_format": "sha256=<hex(hmac_sha256(signing_secret, f'{timestamp}.{raw_json_body}'))>",
+                "supported_events": [
+                    "dispatch.confirmed",
+                    "ambulance.released",
+                    "ambulance.released_all",
+                    "ambulance.synced",
+                    "incident.score_overridden",
+                    "patients.synced",
+                    "integration.test",
+                ],
+            },
+            "endpoints": {
+                "sync_patients_json": "POST /api/v1/integration/patients/sync",
+                "import_patients_csv": "POST /api/v1/integration/patients/import.csv",
+                "export_patients_csv": "GET /api/v1/integration/patients/export.csv",
+                "list_ambulances": "GET /api/v1/integration/ambulances",
+                "sync_ambulances_json": "POST /api/v1/integration/ambulances/sync",
+                "import_ambulances_csv": "POST /api/v1/integration/ambulances/import.csv",
+                "export_ambulances_csv": "GET /api/v1/integration/ambulances/export.csv",
+                "export_incidents_csv": "GET /api/v1/integration/incidents/export.csv",
+                "register_webhook": "POST /api/v1/integration/webhooks",
+                "list_webhooks": "GET /api/v1/integration/webhooks",
+                "list_webhook_deliveries": "GET /api/v1/integration/webhooks/deliveries",
+                "send_test_webhook": "POST /api/v1/integration/webhooks/test",
+            },
+        }
+
+    @app.post("/api/v1/integration/patients/sync", tags=["Phase 13: Hospital Integration API"])
+    async def integration_sync_patients(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Batch upsert hospital patient records & VIP priority flags via JSON REST API."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        pts = payload.get("patients")
+        if not isinstance(pts, list):
+            raise HTTPException(status_code=422, detail="patients array is required")
+        res = repo.sync_patients_batch(hospital_id=hid, patients=pts, actor=str(claims.get("name") or "INTEGRATION_API"))
+        try:
+            webhook_dispatcher.emit_event(
+                hospital_id=hid,
+                event_type="patients.synced",
+                payload={"synced_count": res["synced_count"], "skipped_count": res["skipped_count"]},
+            )
+        except Exception:
+            pass
+        return res
+
+    @app.post("/api/v1/integration/patients/import.csv", tags=["Phase 13: Hospital Integration API"])
+    async def integration_import_patients_csv(request: Request) -> dict[str, Any]:
+        """Import patients CSV (`text/csv` raw body or JSON `{\"csv_text\": ...}`) for caller's hospital."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        ct = (request.headers.get("content-type") or "").lower()
+        if "application/json" in ct:
+            body = await request.json()
+            csv_text = str((body or {}).get("csv_text") or "").strip()
+        else:
+            csv_text = (await request.body()).decode("utf-8", errors="replace").strip()
+        if not csv_text:
+            raise HTTPException(status_code=422, detail="CSV content is required")
+        try:
+            return repo.import_patients_csv(hospital_id=hid, csv_text=csv_text, actor=str(claims.get("name") or "INTEGRATION_API"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/v1/integration/patients/export.csv", tags=["Phase 13: Hospital Integration API"])
+    async def integration_export_patients_csv(request: Request) -> PlainTextResponse:
+        """Download registered patients as CSV strictly for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        csv_body = repo.export_patients_csv(hospital_id=hid)
+        return PlainTextResponse(
+            content=csv_body,
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=patients_{hid}.csv"},
+        )
+
+    @app.get("/api/v1/integration/ambulances", tags=["Phase 13: Hospital Integration API"])
+    async def integration_list_ambulances(request: Request) -> dict[str, Any]:
+        """Read current ambulance availability and coordinates for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        items = repo.list_ambulances(hospital_id=hid)
+        return {"hospital_id": hid, "count": len(items), "ambulances": items}
+
+    @app.post("/api/v1/integration/ambulances/sync", tags=["Phase 13: Hospital Integration API"])
+    async def integration_sync_ambulances(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Sync ambulance GPS coordinates and availability from hospital fleet software."""
+        claims = _require_auth(request, CREW_AND_DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        ambs = payload.get("ambulances")
+        if not isinstance(ambs, list):
+            raise HTTPException(status_code=422, detail="ambulances array is required")
+        res = repo.sync_ambulances_batch(hospital_id=hid, ambulances=ambs, actor=str(claims.get("name") or "INTEGRATION_API"))
+        manager.broadcast_event({"event_type": "fleet.updated", "hospital_id": hid})
+        try:
+            webhook_dispatcher.emit_event(
+                hospital_id=hid,
+                event_type="ambulance.synced",
+                payload={"synced_count": res["synced_count"], "ambulances": res["ambulances"]},
+            )
+        except Exception:
+            pass
+        return res
+
+    @app.post("/api/v1/integration/ambulances/import.csv", tags=["Phase 13: Hospital Integration API"])
+    async def integration_import_ambulances_csv(request: Request) -> dict[str, Any]:
+        """Import ambulance fleet positions/availability from CSV (`text/csv` or JSON `{\"csv_text\": ...}`)."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        ct = (request.headers.get("content-type") or "").lower()
+        if "application/json" in ct:
+            body = await request.json()
+            csv_text = str((body or {}).get("csv_text") or "").strip()
+        else:
+            csv_text = (await request.body()).decode("utf-8", errors="replace").strip()
+        if not csv_text:
+            raise HTTPException(status_code=422, detail="CSV content is required")
+        try:
+            res = repo.import_ambulances_csv(hospital_id=hid, csv_text=csv_text, actor=str(claims.get("name") or "INTEGRATION_API"))
+            manager.broadcast_event({"event_type": "fleet.updated", "hospital_id": hid})
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/v1/integration/ambulances/export.csv", tags=["Phase 13: Hospital Integration API"])
+    async def integration_export_ambulances_csv(request: Request) -> PlainTextResponse:
+        """Download ambulance fleet status & GPS coordinates as CSV for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        csv_body = repo.export_ambulances_csv(hospital_id=hid)
+        return PlainTextResponse(
+            content=csv_body,
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=ambulances_{hid}.csv"},
+        )
+
+    @app.get("/api/v1/integration/incidents/export.csv", tags=["Phase 13: Hospital Integration API"])
+    async def integration_export_incidents_csv(request: Request) -> PlainTextResponse:
+        """Download emergency triage incidents & dispatch history as CSV for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        csv_body = repo.export_incidents_csv(hospital_id=hid)
+        return PlainTextResponse(
+            content=csv_body,
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=incidents_{hid}.csv"},
+        )
+
+    @app.get("/api/v1/integration/webhooks", tags=["Phase 13: Hospital Integration API"])
+    async def integration_list_webhooks(request: Request) -> dict[str, Any]:
+        """List registered HMAC-signed webhook endpoints for caller's hospital."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        hooks = repo.list_webhooks(hospital_id=hid, include_secret=False)
+        return {"hospital_id": hid, "count": len(hooks), "webhooks": hooks}
+
+    @app.post("/api/v1/integration/webhooks", tags=["Phase 13: Hospital Integration API"])
+    async def integration_create_webhook(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Register an HMAC-SHA256 signed webhook URL for external hospital software (Admin only)."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        target_url = str(payload.get("target_url") or "").strip()
+        if not target_url:
+            raise HTTPException(status_code=422, detail="target_url is required")
+        try:
+            hook = repo.create_webhook(
+                hospital_id=hid,
+                name=str(payload.get("name") or "Hospital HMS Webhook"),
+                target_url=target_url,
+                signing_secret=str(payload.get("signing_secret") or ""),
+                events=payload.get("events") if isinstance(payload.get("events"), list) else None,
+                active=bool(payload.get("active", True)),
+                actor=str(claims.get("name") or "ADMIN"),
+            )
+            return {"status": "created", "webhook": hook}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.delete("/api/v1/integration/webhooks/{webhook_id}", tags=["Phase 13: Hospital Integration API"])
+    async def integration_delete_webhook(request: Request, webhook_id: str) -> dict[str, Any]:
+        """Remove a hospital integration webhook endpoint."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        deleted = repo.delete_webhook(webhook_id, hospital_id=hid, actor=str(claims.get("name") or "ADMIN"))
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Webhook not found")
+        return {"status": "deleted", "webhook_id": webhook_id}
+
+    @app.get("/api/v1/integration/webhooks/deliveries", tags=["Phase 13: Hospital Integration API"])
+    async def integration_list_webhook_deliveries(request: Request, limit: int = 50) -> dict[str, Any]:
+        """Inspect recent signed webhook delivery attempts, HTTP status codes, and failures."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        deliveries = repo.list_webhook_deliveries(hospital_id=hid, limit=limit)
+        return {"hospital_id": hid, "count": len(deliveries), "deliveries": deliveries}
+
+    @app.post("/api/v1/integration/webhooks/test", tags=["Phase 13: Hospital Integration API"])
+    async def integration_send_test_webhook(
+        request: Request,
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Trigger a signed test webhook event for caller's hospital without blocking triage."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        queued = webhook_dispatcher.emit_event(
+            hospital_id=hid,
+            event_type="integration.test",
+            payload={"message": str((payload or {}).get("message") or "Triage Central integration connectivity test"), "hospital_id": hid},
+        )
+        return {"status": "queued", "queued_count": len(queued), "deliveries": queued}
+
+    # -----------------------------------------------------------------
+    # Phase 14: Product Website, Demo Form, Plans/Usage, Monitoring, Backups & Status
+    # -----------------------------------------------------------------
+    def _build_status_snapshot() -> dict[str, Any]:
+        uptime_s = round(max(0.0, time.monotonic() - started_monotonic), 1)
+        db_ok = True
+        try:
+            hospitals_cnt = len(repo.list_hospitals()) if hasattr(repo, "list_hospitals") else 1
+            backups_list = repo.list_backups(limit=5) if hasattr(repo, "list_backups") else []
+        except Exception:
+            db_ok = False
+            hospitals_cnt = 0
+            backups_list = []
+        return {
+            "status": "operational" if db_ok else "degraded",
+            "service": "Triage Central — 112 Emergency Dispatch & AI Triage",
+            "phase": 14,
+            "started_at": started_at_iso,
+            "uptime_seconds": uptime_s,
+            "emergency_calls_protected": True,
+            "components": {
+                "api_server": "operational",
+                "database": "operational" if db_ok else "degraded",
+                "exotel_telephony_ws": "operational",
+                "sarvam_stt_pipeline": "configured" if cfg.sarvam_api_key else "fallback_or_mock",
+                "sms_outbox_worker": "operational",
+                "hms_webhook_worker": "operational",
+            },
+            "metrics": {
+                "hospitals_onboarded": hospitals_cnt,
+                "active_calls": len(manager.active_sessions),
+                "completed_calls": len(manager.completed_sessions),
+                "active_stt_streams": limiter.active,
+                "max_stt_streams": limiter.limit,
+                "peak_stt_streams": limiter.peak_active,
+                "active_alerts": len(system_alerts),
+                "backups_recorded": len(backups_list),
+                "latest_backup": backups_list[0] if backups_list else None,
+            },
+        }
+
+    @app.get("/product", response_class=HTMLResponse, include_in_schema=False)
+    async def product_landing_page() -> HTMLResponse:
+        """Public product website with subscription plans & interactive hospital demo request form."""
+        html = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Triage Central — AI 112 Emergency Dispatch Platform</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#0b1120;color:#e2e8f0;line-height:1.55}
+    .wrap{max-width:1040px;margin:0 auto;padding:2rem 1.25rem}
+    .hero{background:linear-gradient(135deg,#0f172a,#1e293b);border:1px solid #334155;border-radius:16px;padding:2rem;margin-bottom:1.5rem}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:1rem;margin-bottom:1.5rem}
+    .card{background:#111827;border:1px solid #334155;border-radius:12px;padding:1.25rem}
+    .badge{display:inline-block;background:#064e3b;color:#6ee7b7;padding:.2rem .6rem;border-radius:999px;font-size:.8rem;font-weight:700}
+    input,textarea{width:100%;box-sizing:border-box;padding:.6rem;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#f8fafc;margin-bottom:.65rem}
+    button{background:#2563eb;color:#fff;border:none;padding:.75rem 1.25rem;border-radius:8px;font-weight:700;cursor:pointer}
+    a{color:#60a5fa}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <span class="badge">Live Multi-Hospital Emergency Triage</span>
+      <h1>Triage Central — Real-Time Multilingual Emergency Call Triage &amp; Dispatch</h1>
+      <p>Live Hindi, Marathi, and English emergency streaming STT + 7-layer clinical safety filtering + human-confirmed nearest ambulance dispatch + hospital HMS webhooks.</p>
+      <p><strong>Safety Guarantee:</strong> Emergency calls are <em>never</em> cut off for an unpaid invoice without a signed, agreed clinical handover.</p>
+      <p><a href="/">Open Dispatch Console</a> &bull; <a href="/status">System Status &amp; Monitoring</a> &bull; <a href="/docs">REST Integration API Docs</a></p>
+    </div>
+    <h2>Hospital Plans</h2>
+    <div class="grid">
+      <div class="card"><h3>Starter</h3><p>500 calls/mo &bull; 1 Helpline &bull; Call Forwarding or Exotel Number &bull; CSV Patient Import</p></div>
+      <div class="card"><h3>Growth</h3><p>2,500 calls/mo &bull; Multi-Unit Dispatch &bull; DLT SMS + Bilingual AI Callbacks &bull; HMS Webhooks</p></div>
+      <div class="card"><h3>Enterprise</h3><p>Unlimited Fleet &bull; Exotel StreamKit SIP PBX &bull; Postgres RLS + Automated Backups &amp; 99.9% SLA</p></div>
+    </div>
+    <div class="card" id="demo-card">
+      <h2>Request a Live Hospital Demo</h2>
+      <form id="demoForm">
+        <input name="hospital_name" placeholder="Hospital / Control Room Name *" required />
+        <input name="contact_name" placeholder="Your Name & Title *" required />
+        <input name="email" type="email" placeholder="Work Email" />
+        <input name="phone" placeholder="Phone Number" />
+        <input name="city" placeholder="City" value="Pune" />
+        <textarea name="notes" rows="3" placeholder="Fleet size, phone setup (forwarding / SIP / Exotel), EHR software..."></textarea>
+        <button type="submit">Request Hospital Demo</button>
+      </form>
+      <p id="demoResult" style="color:#6ee7b7;font-weight:600"></p>
+    </div>
+  </div>
+  <script>
+    document.getElementById('demoForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const body = Object.fromEntries(fd.entries());
+      const res = await fetch('/api/public/demo-requests', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      const data = await res.json();
+      document.getElementById('demoResult').textContent = res.ok ? ('Demo request received (' + data.demo_request.id + ') — our team will contact you shortly.') : (data.detail || 'Submission failed');
+      if (res.ok) e.target.reset();
+    });
+  </script>
+</body>
+</html>"""
+        return HTMLResponse(content=html, status_code=200)
+
+    @app.post("/api/public/demo-requests", tags=["Phase 14: Plans & Operations"])
+    async def submit_demo_request(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Public endpoint storing hospital demo requests from the product website."""
+        try:
+            row = repo.create_demo_request(
+                hospital_name=str(payload.get("hospital_name") or ""),
+                contact_name=str(payload.get("contact_name") or ""),
+                email=str(payload.get("email") or ""),
+                phone=str(payload.get("phone") or ""),
+                city=str(payload.get("city") or ""),
+                fleet_size=int(payload.get("fleet_size") or 5),
+                notes=str(payload.get("notes") or ""),
+            )
+            return {"status": "received", "demo_request": row}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/ops/demo-requests", tags=["Phase 14: Plans & Operations"])
+    async def list_submitted_demo_requests(request: Request, limit: int = 100) -> dict[str, Any]:
+        """List inbound hospital demo requests (Admin/Supervisor)."""
+        _require_auth(request, ADMIN_ROLES)
+        rows = repo.list_demo_requests(limit=limit)
+        return {"count": len(rows), "demo_requests": rows}
+
+    @app.get("/status/json", tags=["Phase 14: Plans & Operations"])
+    async def get_public_status_json() -> dict[str, Any]:
+        """Public JSON status & live operational telemetry for external monitoring."""
+        return _build_status_snapshot()
+
+    @app.get("/status", response_class=HTMLResponse, include_in_schema=False)
+    async def get_public_status_page() -> HTMLResponse:
+        """Public HTML status page displaying live health, concurrency, backups & uptime."""
+        snap = _build_status_snapshot()
+        comp_rows = "".join(
+            f"<li><strong>{k}</strong>: <span style='color:#6ee7b7'>{v}</span></li>"
+            for k, v in snap["components"].items()
+        )
+        m = snap["metrics"]
+        html = f"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Triage Central System Status</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;max-width:780px;margin:2rem auto;padding:0 1rem}}
+.box{{background:#111827;border:1px solid #334155;border-radius:12px;padding:1.25rem;margin-bottom:1rem}}</style></head>
+<body>
+  <h1>Triage Central — System Status: <span style="color:#6ee7b7">{snap['status'].upper()}</span></h1>
+  <div class="box"><p><strong>Uptime:</strong> {snap['uptime_seconds']}s &bull; <strong>Emergency Call Protection:</strong> Enabled (never disconnected for billing)</p>
+  <ul>{comp_rows}</ul></div>
+  <div class="box"><p><strong>Hospitals Onboarded:</strong> {m['hospitals_onboarded']} &bull; <strong>Active Calls:</strong> {m['active_calls']} &bull; <strong>STT Streams:</strong> {m['active_stt_streams']}/{m['max_stt_streams']} (Peak {m['peak_stt_streams']}) &bull; <strong>Backups:</strong> {m['backups_recorded']}</p></div>
+</body></html>"""
+        return HTMLResponse(content=html, status_code=200)
+
+    @app.get("/ops/monitoring", tags=["Phase 14: Plans & Operations"])
+    async def get_ops_monitoring(request: Request) -> dict[str, Any]:
+        """Authenticated operational monitoring dashboard metrics scoped to hospital + platform health."""
+        claims = _require_auth(request, CREW_AND_DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        snap = _build_status_snapshot()
+        hosp_alerts = [a for a in system_alerts if (a.get("hospital_id") or DEFAULT_HOSPITAL_ID) == hid]
+        snap["hospital_id"] = hid
+        snap["hospital_alerts_count"] = len(hosp_alerts)
+        snap["hospital_usage"] = repo.get_hospital_usage(hid)
+        return snap
+
+    @app.get("/ops/usage", tags=["Phase 14: Plans & Operations"])
+    async def get_current_hospital_usage(request: Request) -> dict[str, Any]:
+        """Return subscription plan and real-time usage counters strictly for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        return repo.get_hospital_usage(hid)
+
+    @app.get("/ops/usage/all", tags=["Phase 14: Plans & Operations"])
+    async def get_all_hospitals_usage(request: Request) -> dict[str, Any]:
+        """Return usage across all hospitals (platform admin on HOSP-DEFAULT)."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        if cfg.enforce_access_control and hid != DEFAULT_HOSPITAL_ID:
+            return {"count": 1, "hospitals": [repo.get_hospital_usage(hid)]}
+        items = repo.list_all_hospitals_usage()
+        return {"count": len(items), "hospitals": items}
+
+    @app.get("/ops/subscription", tags=["Phase 14: Plans & Operations"])
+    async def get_hospital_subscription_endpoint(request: Request) -> dict[str, Any]:
+        """Get current hospital's subscription tier, billing state & emergency call protection flag."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        return {"subscription": repo.get_hospital_subscription(hid)}
+
+    @app.put("/ops/subscription", tags=["Phase 14: Plans & Operations"])
+    async def update_hospital_subscription_endpoint(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Update hospital subscription or billing state (never blocks emergency calls without agreed handover)."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        target_id = str(payload.get("hospital_id") or "").strip()
+        if target_id and target_id != hid:
+            raise HTTPException(status_code=403, detail="Cannot modify another hospital's subscription")
+        try:
+            sub = repo.update_hospital_subscription(
+                hospital_id=hid,
+                plan_tier=payload.get("plan_tier"),
+                billing_status=payload.get("billing_status"),
+                monthly_call_quota=payload.get("monthly_call_quota"),
+                handover_agreed=payload.get("handover_agreed"),
+                handover_notes=payload.get("handover_notes"),
+                actor=str(claims.get("name") or "ADMIN"),
+            )
+            if sub["billing_status"] == "past_due":
+                _record_system_alert(
+                    "billing",
+                    f"Subscription past_due for {hid}; emergency call handling remains ACTIVE and protected.",
+                    hospital_id=hid,
+                )
+            return {"status": "updated", "subscription": sub}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/ops/backups", tags=["Phase 14: Plans & Operations"])
+    async def list_system_backups_endpoint(request: Request, limit: int = 30) -> dict[str, Any]:
+        """List verified database backups visible to hospital admin."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        items = repo.list_backups(hospital_id=None if hid == DEFAULT_HOSPITAL_ID else hid, limit=limit)
+        return {"count": len(items), "backups": items}
+
+    @app.post("/ops/backups", tags=["Phase 14: Plans & Operations"])
+    async def create_system_backup_endpoint(request: Request) -> dict[str, Any]:
+        """Create an atomic SHA-256 verified database backup snapshot."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        backup_dir = cfg.resolve_sqlite_path().parent / "backups"
+        bkp = repo.create_database_backup(
+            backup_dir=backup_dir,
+            hospital_id=hid,
+            actor=str(claims.get("name") or "ADMIN"),
+        )
+        return {"status": "created", "backup": bkp}
+
+    @app.post("/ops/backups/{backup_id}/restore", tags=["Phase 14: Plans & Operations"])
+    async def restore_system_backup_endpoint(request: Request, backup_id: str) -> dict[str, Any]:
+        """Verify SHA-256 integrity and restore database state from backup snapshot."""
+        claims = _require_auth(request, ADMIN_ROLES)
+        hid = _hospital_id_from(claims)
+        existing = [b for b in repo.list_backups(limit=100) if b["id"] == backup_id]
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Backup {backup_id} not found")
+        if cfg.enforce_access_control and hid != DEFAULT_HOSPITAL_ID and existing[0]["hospital_id"] != hid:
+            raise HTTPException(status_code=403, detail="Not authorized to restore another hospital's backup")
+        try:
+            res = repo.restore_database_from_backup(backup_id, actor=str(claims.get("name") or "ADMIN"))
+            manager.broadcast_event({"event_type": "system.restored", "hospital_id": hid, "backup_id": backup_id})
+            return res
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
     @app.get("/audit-logs")
     async def list_audit_logs(request: Request, limit: int = 100) -> dict[str, Any]:
-        """Retrieve immutable audit log entries."""
-        _require_auth(request)
+        """Retrieve immutable audit log entries scoped strictly to caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         try:
-            return {"logs": repo.list_audit_logs(limit=limit)}
+            return {"hospital_id": hid, "logs": repo.list_audit_logs(limit=limit, hospital_id=hid)}
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     # -----------------------------------------------------------------
@@ -1152,13 +2546,14 @@ def create_app(
         request: Request,
         incident_id: str | None = None,
     ) -> dict[str, Any]:
-        """List scheduled and completed post-dispatch follow-ups."""
-        _require_auth(request)
+        """List scheduled and completed post-dispatch follow-ups for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         try:
-            items = repo.list_followups(incident_id=incident_id)
-            return {"count": len(items), "followups": items}
+            items = repo.list_followups(incident_id=incident_id, hospital_id=hid)
+            return {"count": len(items), "hospital_id": hid, "followups": items}
         except Exception as exc:
-            _record_system_alert("database", str(exc))
+            _record_system_alert("database", str(exc), hospital_id=hid)
             raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     @app.post("/incidents/{incident_id}/followup")
@@ -1168,10 +2563,11 @@ def create_app(
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
         """Trigger or record an immediate post-dispatch ambulance arrival check."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         actor = str(claims.get("name") or "DISPATCHER")
         try:
-            fup = repo.schedule_followup(incident_id=incident_id, actor=actor)
+            fup = repo.schedule_followup(incident_id=incident_id, hospital_id=hid, actor=actor)
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -1185,7 +2581,7 @@ def create_app(
                 caller_response=str(body.get("caller_response") or ""),
             )
 
-        updated = await _execute_followup_check(fup["id"], simulated_result=sim_result, actor=actor)
+        updated = await _execute_followup_check(fup["id"], simulated_result=sim_result, actor=actor, hospital_id=hid)
         return {"status": "checked", "followup": updated}
 
     @app.post("/followups/{followup_id}/outcome")
@@ -1194,8 +2590,9 @@ def create_app(
         followup_id: str,
         payload: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
-        """Record caller's answer (or no-answer) to an automated follow-up check."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        """Record caller's answer (or crew arrival confirmation) on a follow-up check."""
+        claims = _require_auth(request, CREW_AND_DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         actor = str(claims.get("name") or "DISPATCHER")
         sim_result = FollowupCallResult(
             answered=bool(payload.get("answered", False)),
@@ -1205,7 +2602,7 @@ def create_app(
             error=str(payload.get("error") or ""),
         )
         try:
-            updated = await _execute_followup_check(followup_id, simulated_result=sim_result, actor=actor)
+            updated = await _execute_followup_check(followup_id, simulated_result=sim_result, actor=actor, hospital_id=hid)
             return {"status": "recorded", "followup": updated}
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -1220,12 +2617,13 @@ def create_app(
         status: str | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """List queued, sent, delivered, simulated, and failed SMS records."""
-        _require_auth(request)
+        """List queued, sent, delivered, simulated, and failed SMS records for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         if not hasattr(repo, "list_sms_messages"):
             return {"count": 0, "messages": []}
-        items = repo.list_sms_messages(incident_id=incident_id, status=status, limit=limit)
-        return {"count": len(items), "messages": items}
+        items = repo.list_sms_messages(incident_id=incident_id, status=status, limit=limit, hospital_id=hid)
+        return {"count": len(items), "hospital_id": hid, "messages": items}
 
     @app.post("/sms/send")
     async def enqueue_sms_endpoint(
@@ -1233,14 +2631,15 @@ def create_app(
         payload: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
         """Queue a DLT-templated SMS in the background without blocking dispatch."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         actor = str(claims.get("name") or "DISPATCHER")
         template_key = str(payload.get("template_key") or "").strip()
         incident_id = str(payload.get("incident_id") or "").strip() or None
         to_phone = str(payload.get("to_phone") or "").strip()
         ctx = dict(payload.get("context") or {})
 
-        inc = repo.get_incident(incident_id) if incident_id else None
+        inc = repo.get_incident(incident_id, hospital_id=hid) if incident_id else None
         if incident_id and inc is None:
             raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
         if inc is not None:
@@ -1250,11 +2649,11 @@ def create_app(
             if "range" not in ctx:
                 ctx["range"] = inc.get("eta_range") or "Estimating"
             if "count" not in ctx:
-                ambs = repo.list_ambulances()
+                ambs = repo.list_ambulances(hospital_id=hid)
                 ctx["count"] = sum(1 for a in ambs if a.get("availability"))
             if "link" not in ctx and hasattr(repo, "create_tracking_token"):
                 base_url = _resolve_http_base_url(request, cfg)
-                tok = repo.create_tracking_token(incident_id=incident_id, ttl_seconds=3600)
+                tok = repo.create_tracking_token(incident_id=incident_id, ttl_seconds=3600, hospital_id=hid)
                 ctx["link"] = f"{base_url}/track/{tok['token']}"
 
         try:
@@ -1264,6 +2663,7 @@ def create_app(
                 context=ctx,
                 incident_id=incident_id,
                 call_id=inc["call_id"] if inc is not None else payload.get("call_id"),
+                hospital_id=hid,
                 actor=actor,
             )
         except ValueError as exc:
@@ -1273,9 +2673,13 @@ def create_app(
 
     @app.post("/sms/messages/{sms_id}/retry")
     async def retry_sms_endpoint(request: Request, sms_id: str) -> dict[str, Any]:
-        """Re-enqueue a failed or stalled SMS message for background delivery."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        """Re-enqueue a failed or stalled SMS message belonging to caller's hospital."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         actor = str(claims.get("name") or "DISPATCHER")
+        existing = repo.get_sms_message(sms_id, hospital_id=hid)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"SMS {sms_id} not found")
         try:
             row = sms_queue.requeue_existing(sms_id, actor=actor)
         except NotFoundError as exc:
@@ -1304,13 +2708,20 @@ def create_app(
     # Phase 10: AI Voice Callbacks (Exotel Outbound Flow + Voicebot WS)
     # -----------------------------------------------------------------
     def _emit_callback_update(cb_row: dict[str, Any]) -> dict[str, Any]:
-        manager.broadcast_event({"event_type": "voice_callback.updated", "callback": cb_row})
+        manager.broadcast_event(
+            {
+                "event_type": "voice_callback.updated",
+                "hospital_id": str(cb_row.get("hospital_id") or DEFAULT_HOSPITAL_ID),
+                "callback": cb_row,
+            }
+        )
         return cb_row
 
     async def _dial_voice_callback(callback_id: str, *, actor: str = "SYSTEM") -> dict[str, Any]:
         cb = repo.get_voice_callback(callback_id)
         if cb is None:
             raise NotFoundError(f"Voice callback {callback_id} not found")
+        hid = str(cb.get("hospital_id") or DEFAULT_HOSPITAL_ID)
         attempt = int(cb.get("attempt_count", 0)) + 1
         dial_res = await active_callback_dialer(cb)
         if dial_res.ok:
@@ -1330,6 +2741,7 @@ def create_app(
             "voice_callback",
             f"AI voice callback failed for {cb.get('phone_number')}: {err}",
             str(cb.get("call_id") or ""),
+            hospital_id=hid,
         )
         updated = repo.update_voice_callback(
             callback_id,
@@ -1349,6 +2761,7 @@ def create_app(
         call_sid: str = "",
         actor: str = "EXOTEL_WEBHOOK",
     ) -> dict[str, Any]:
+        hid = str(cb.get("hospital_id") or DEFAULT_HOSPITAL_ID)
         norm_status = normalize_exotel_call_status(raw_status)
         if call_sid and norm_status in ("NO_ANSWER", "FAILED"):
             details = await active_details_fetcher(call_sid)
@@ -1370,6 +2783,7 @@ def create_app(
                 "voice_callback",
                 f"AI voice callback unanswered/failed ({norm_status}) for {cb.get('phone_number')} — request NOT cancelled.",
                 str(cb.get("call_id") or ""),
+                hospital_id=hid,
             )
             can_retry = int(cb.get("attempt_count", 0)) <= int(cb.get("max_retries", cfg.voice_callback_max_retries))
             repo.update_voice_callback(
@@ -1382,7 +2796,7 @@ def create_app(
             )
             if can_retry:
                 return await _dial_voice_callback(cb["id"], actor="CALLBACK_RETRY")
-            return _emit_callback_update(repo.get_voice_callback(cb["id"]) or cb)
+            return _emit_callback_update(repo.get_voice_callback(cb["id"], hospital_id=hid) or cb)
 
         updated = repo.update_voice_callback(cb["id"], actor=actor, status=norm_status)
         return _emit_callback_update(updated)
@@ -1393,12 +2807,13 @@ def create_app(
         incident_id: str | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """List AI voice callbacks and their outcomes."""
-        _require_auth(request)
+        """List AI voice callbacks and their outcomes for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         if not hasattr(repo, "list_voice_callbacks"):
             return {"count": 0, "callbacks": []}
-        items = repo.list_voice_callbacks(incident_id=incident_id, limit=limit)
-        return {"count": len(items), "callbacks": items}
+        items = repo.list_voice_callbacks(incident_id=incident_id, limit=limit, hospital_id=hid)
+        return {"count": len(items), "hospital_id": hid, "callbacks": items}
 
     @app.post("/incidents/{incident_id}/voice-callback")
     async def start_voice_callback_endpoint(
@@ -1407,19 +2822,20 @@ def create_app(
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
         """Initiate an outbound Exotel Voicebot AI callback for confirmation or arrival check."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         actor = str(claims.get("name") or "DISPATCHER")
         body = payload or {}
         purpose = str(body.get("purpose") or "confirmation").strip()
         if purpose not in ("confirmation", "arrival_followup", "waiting_update"):
             raise HTTPException(status_code=422, detail="purpose must be confirmation, arrival_followup, or waiting_update")
 
-        inc = repo.get_incident(incident_id)
+        inc = repo.get_incident(incident_id, hospital_id=hid)
         if inc is None:
             raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
 
         lang = str(body.get("language_code") or inc.get("detected_language") or "en-IN").strip() or "en-IN"
-        ambs = repo.list_ambulances()
+        ambs = repo.list_ambulances(hospital_id=hid)
         free_count = sum(1 for a in ambs if a.get("availability"))
         native_part, en_part = build_bilingual_callback_parts(
             inc,
@@ -1429,6 +2845,7 @@ def create_app(
         )
         script = f"[{lang}] {native_part} || [en-IN] {en_part}" if native_part else en_part
         cb = repo.create_voice_callback(
+            hospital_id=hid,
             incident_id=inc["incident_id"],
             call_id=inc["call_id"],
             phone_number=str(inc.get("phone_number") or ""),
@@ -1466,8 +2883,9 @@ def create_app(
     @app.post("/voice-callbacks/{callback_id}/poll-details")
     async def poll_voice_callback_details(request: Request, callback_id: str) -> dict[str, Any]:
         """Fallback poll of Exotel Call Details API if StatusCallback was missed."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
-        cb = repo.get_voice_callback(callback_id)
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        cb = repo.get_voice_callback(callback_id, hospital_id=hid)
         if cb is None:
             raise HTTPException(status_code=404, detail=f"Voice callback {callback_id} not found")
         details = await active_details_fetcher(cb.get("exotel_call_sid") or "")
@@ -1487,30 +2905,40 @@ def create_app(
     # -----------------------------------------------------------------
     @app.get("/sessions")
     async def list_sessions(request: Request) -> dict[str, Any]:
-        """List active and completed call stream sessions."""
-        _require_auth(request)
+        """List active and completed call stream sessions for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         return {
-            "active": [s.to_summary() for s in manager.active_sessions.values()],
-            "completed": [s.to_summary() for s in manager.completed_sessions],
+            "hospital_id": hid,
+            "active": [s.to_summary() for s in manager.active_sessions.values() if s.hospital_id == hid],
+            "completed": [s.to_summary() for s in manager.completed_sessions if s.hospital_id == hid],
         }
 
     @app.get("/sessions/{session_id}")
     async def get_session_detail(request: Request, session_id: str) -> dict[str, Any]:
-        """Retrieve a single session summary by session_id or call_id."""
-        _require_auth(request)
-        session = manager.get_session(session_id)
+        """Retrieve a single session summary by session_id or call_id (own hospital only)."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        session = manager.get_session(session_id, hospital_id=hid)
         if session is None:
             raise HTTPException(status_code=404, detail="Session not found")
         return session.to_summary()
 
     @app.get("/calls")
     async def list_calls(request: Request) -> dict[str, Any]:
-        """List all calls keyed by canonical call_id with concurrency telemetry."""
-        _require_auth(request)
+        """List calls keyed by canonical call_id strictly for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        scoped_calls = {
+            call_id: s.to_summary()
+            for call_id, s in manager.calls_by_id.items()
+            if s.hospital_id == hid
+        }
         return {
-            "calls": {call_id: s.to_summary() for call_id, s in manager.calls_by_id.items()},
-            "active_count": len(manager.active_sessions),
-            "completed_count": len(manager.completed_sessions),
+            "hospital_id": hid,
+            "calls": scoped_calls,
+            "active_count": sum(1 for s in manager.active_sessions.values() if s.hospital_id == hid),
+            "completed_count": sum(1 for s in manager.completed_sessions if s.hospital_id == hid),
             "active_stt_streams": limiter.active,
             "max_concurrent_stt_streams": limiter.limit,
             "peak_concurrent_stt_streams": limiter.peak_active,
@@ -1518,19 +2946,22 @@ def create_app(
 
     @app.get("/calls/live")
     async def list_live_calls(request: Request) -> dict[str, Any]:
-        """List only calls currently live on the server."""
-        _require_auth(request)
-        live = manager.get_live_calls()
+        """List only calls currently live on the server for caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        live = manager.get_live_calls(hospital_id=hid)
         return {
+            "hospital_id": hid,
             "live_count": len(live),
             "calls": [s.to_summary() for s in live],
         }
 
     @app.get("/recordings")
     async def list_recordings(request: Request, limit: int = 100) -> dict[str, Any]:
-        """Return full metadata for every recorded call audio WAV (disk + live session details)."""
-        _require_auth(request)
-        rows = repo.list_recordings(limit=limit)
+        """Return full metadata for recorded call WAVs belonging strictly to caller's hospital."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        rows = repo.list_recordings(limit=limit, hospital_id=hid)
         seen_calls: set[str] = set()
         enriched: list[dict[str, Any]] = []
 
@@ -1554,7 +2985,7 @@ def create_app(
         for row in rows:
             cid = row["call_id"]
             seen_calls.add(cid)
-            sess = manager.get_call(cid)
+            sess = manager.get_call(cid, hospital_id=hid)
             fsize, wav_sr, wav_dur, fname = _inspect_wav(row.get("output_wav_path"))
             enriched.append(
                 {
@@ -1573,6 +3004,8 @@ def create_app(
             )
 
         for cid, sess in manager.calls_by_id.items():
+            if sess.hospital_id != hid:
+                continue
             if cid in seen_calls:
                 continue
             if sess.bytes_received == 0 and not sess.output_wav_path:
@@ -1581,6 +3014,7 @@ def create_app(
                 {
                     "call_id": cid,
                     "incident_id": cid,
+                    "hospital_id": hid,
                     "phone_number": sess.from_number,
                     "start_time": sess.started_at,
                     "call_status": sess.state,
@@ -1604,12 +3038,13 @@ def create_app(
                     "audio_url": f"/calls/{cid}/audio",
                 }
             )
-        return {"count": len(enriched), "recordings": enriched}
+        return {"count": len(enriched), "hospital_id": hid, "recordings": enriched}
 
     @app.post("/calls/simulate")
     async def simulate_test_call(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """Ingest a simulated emergency call through the full triage + DB pipeline."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
+        """Ingest a simulated emergency call through the full triage + DB pipeline for caller's hospital."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         phone_number = str(payload.get("phone_number") or "+919820012345").strip()
         language_code = str(payload.get("language_code") or "en-IN").strip()
         original_text = str(payload.get("original_text") or "").strip()
@@ -1659,7 +3094,7 @@ def create_app(
                     for idx in range(num_samples)
                 )
 
-        session = manager.create_session(sample_rate=sample_rate)
+        session = manager.create_session(sample_rate=sample_rate, hospital_id=hid)
         sim_call_id = f"sim-{uuid.uuid4().hex[:8]}"
         start_event = StartEvent(
             event="start",
@@ -1730,7 +3165,7 @@ def create_app(
                     repeated_call_threshold=cfg.repeated_call_threshold,
                 )
             except Exception as exc:
-                _record_system_alert("scoring", f"Simulated LLM scoring failed: {exc}", session.call_id)
+                _record_system_alert("scoring", f"Simulated LLM scoring failed: {exc}", session.call_id, hospital_id=hid)
                 session.flag_human_review(f"LLM scoring error: {exc}")
 
         if not keep_live:
@@ -1742,7 +3177,7 @@ def create_app(
             manager.complete_session(session, abrupt=False, transferred=False)
 
         _sync_session_to_db(session)
-        synced = repo.get_incident(session.call_id)
+        synced = _repo_get_incident(session.call_id, hospital_id=hid)
         if synced is not None:
             inc_id = synced["incident_id"]
             if payload.get("lat") is not None and payload.get("lon") is not None:
@@ -1754,6 +3189,7 @@ def create_app(
                     landmark=str(payload.get("landmark") or ""),
                     location_source="manual",
                     actor="SIMULATOR",
+                    hospital_id=hid,
                 )
             elif payload.get("landmark"):
                 repo.update_incident_location(
@@ -1764,13 +3200,15 @@ def create_app(
                     landmark=str(payload["landmark"]),
                     location_source="landmark",
                     actor="SIMULATOR",
+                    hospital_id=hid,
                 )
 
         return {
             "status": "simulated",
             "call_id": session.call_id,
+            "hospital_id": hid,
             "call": session.to_summary(),
-            "incident": repo.get_incident(session.call_id),
+            "incident": _repo_get_incident(session.call_id, hospital_id=hid),
         }
 
     @app.post("/calls/simulate-audio")
@@ -1779,7 +3217,8 @@ def create_app(
         payload: dict[str, Any] = Body(...),
     ) -> dict[str, Any]:
         """Ingest recorded microphone WAV audio, save full recording, and run live Sarvam STT."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
         wav_b64 = str(payload.get("wav_base64") or "").strip()
         if not wav_b64:
             raise HTTPException(status_code=422, detail="wav_base64 is required")
@@ -1799,7 +3238,7 @@ def create_app(
         language_code = str(payload.get("language_code") or cfg.sarvam_language_code).strip()
         priority_customer = bool(payload.get("priority_customer", False))
 
-        session = manager.create_session(sample_rate=sample_rate)
+        session = manager.create_session(sample_rate=sample_rate, hospital_id=hid)
         call_id = f"mic-{uuid.uuid4().hex[:8]}"
         start_event = StartEvent(
             event="start",
@@ -1868,7 +3307,7 @@ def create_app(
         manager.complete_session(session, abrupt=False, transferred=False)
         await _upload_recording_if_configured(session)
         _sync_session_to_db(session)
-        synced = repo.get_incident(session.call_id)
+        synced = _repo_get_incident(session.call_id, hospital_id=hid)
         if synced is not None and payload.get("landmark"):
             repo.update_incident_location(
                 synced["incident_id"],
@@ -1878,25 +3317,30 @@ def create_app(
                 landmark=str(payload["landmark"]),
                 location_source="landmark",
                 actor="MIC_RECORDER",
+                hospital_id=hid,
             )
         return {
             "status": "recorded",
             "call_id": session.call_id,
+            "hospital_id": hid,
             "call": session.to_summary(),
-            "incident": repo.get_incident(session.call_id),
+            "incident": _repo_get_incident(session.call_id, hospital_id=hid),
         }
 
     @app.get("/calls/{call_id}/audio")
     async def get_call_audio(request: Request, call_id: str, download: bool = False) -> Response:
-        """Serve full recorded or live WAV audio from local disk or Supabase Storage (no-cache)."""
-        _require_auth(request)
-        session = manager.get_call(call_id)
+        """Serve full recorded or live WAV audio from local disk or Supabase Storage (own hospital only)."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        session = manager.get_call(call_id, hospital_id=hid)
+        inc = repo.get_incident(call_id, hospital_id=hid)
+        if session is None and inc is None:
+            raise HTTPException(status_code=404, detail="Captured audio WAV not found")
         cloud_ref: str | None = (
             session.custom_parameters.get("cloud_audio_url") if session is not None else None
         )
         wav_path: Path | None = session.output_wav_path if session is not None else None
         if wav_path is None and not cloud_ref:
-            inc = repo.get_incident(call_id)
             raw_path = str((inc or {}).get("output_wav_path") or "")
             if raw_path.startswith("supabase://"):
                 cloud_ref = raw_path
@@ -1945,9 +3389,10 @@ def create_app(
 
     @app.get("/calls/{call_id}")
     async def get_call_detail(request: Request, call_id: str) -> dict[str, Any]:
-        """Retrieve a canonical call record by call_id."""
-        _require_auth(request)
-        session = manager.get_call(call_id)
+        """Retrieve a canonical call record by call_id (own hospital only)."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        session = manager.get_call(call_id, hospital_id=hid)
         if session is None:
             raise HTTPException(status_code=404, detail="Call not found")
         return session.to_summary()
@@ -1957,14 +3402,35 @@ def create_app(
         request: Request,
         include_inactive: bool = False,
     ) -> dict[str, Any]:
-        """List active Exotel co-workers/employees available to receive transferred calls."""
-        _require_auth(request)
-        all_employees = await active_users_fetcher()
-        items = all_employees if include_inactive else [e for e in all_employees if e.get("active")]
+        """List active hospital directory employees + Exotel co-workers available to receive transferred calls."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
+        if exotel_users_fetcher is not None:
+            exo_employees = await active_users_fetcher()
+        else:
+            exo_employees = await default_exotel_users_fetcher(_resolve_hospital_settings(hid))
+
+        db_employees = (
+            repo.list_hospital_employees(hospital_id=hid, include_inactive=True)
+            if hasattr(repo, "list_hospital_employees")
+            else []
+        )
+        seen_phones: set[str] = set()
+        merged: list[dict[str, Any]] = []
+        for e in db_employees + exo_employees:
+            phone = str(e.get("phone_number") or "").strip()
+            if phone and phone in seen_phones:
+                continue
+            if phone:
+                seen_phones.add(phone)
+            merged.append(e)
+
+        items = merged if include_inactive else [e for e in merged if e.get("active")]
         return {
             "count": len(items),
-            "total_employees": len(all_employees),
-            "active_count": sum(1 for e in all_employees if e.get("active")),
+            "hospital_id": hid,
+            "total_employees": len(merged),
+            "active_count": sum(1 for e in merged if e.get("active")),
             "employees": items,
         }
 
@@ -1974,16 +3440,18 @@ def create_app(
         call_id: str,
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
-        """Trigger immediate handoff of an active Voicebot call to a chosen employee or human agent."""
-        claims = _require_auth(request, ("Dispatcher", "Supervisor"))
-        session = manager.get_call(call_id)
+        """Trigger immediate handoff of an active Voicebot call (own hospital only)."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        session = manager.get_call(call_id, hospital_id=hid)
         if session is None:
             raise HTTPException(status_code=404, detail="Call not found")
         if session.state in ("CLOSED", "DISCONNECTED", "TRANSFERRED"):
             raise HTTPException(status_code=409, detail=f"Call is already {session.state}")
 
+        eff_cfg = _resolve_hospital_settings(hid)
         body = payload or {}
-        target = str(body.get("target") or cfg.human_agent_numbers).strip()
+        target = str(body.get("target") or eff_cfg.human_agent_numbers).strip()
         employee_name = str(body.get("employee_name") or "").strip()
         mode = str(body.get("mode") or "pstn").strip().lower()
         reason = str(
@@ -1992,7 +3460,7 @@ def create_app(
         )
         pending_pstn_transfers[call_id] = target
         pending_laptop_transfers.pop(call_id, None)
-        manager.broadcast_event({"event_type": "human_transfer.ended", "call_id": call_id})
+        manager.broadcast_event({"event_type": "human_transfer.ended", "hospital_id": hid, "call_id": call_id})
 
         if mode == "pstn":
             # Ensure /ws/exotel hands off to Exotel Connect immediately instead of holding in laptop mode
@@ -2018,19 +3486,33 @@ def create_app(
         return {
             "status": "transfer_initiated",
             "call_id": call_id,
+            "hospital_id": hid,
             "transfer_target": target,
             "employee_name": employee_name,
             "transfer_reason": reason,
         }
 
+    def _require_ws_claims(websocket: WebSocket) -> dict[str, Any] | None:
+        if not cfg.enforce_access_control:
+            hid = str(websocket.query_params.get("hospital_id") or DEFAULT_HOSPITAL_ID).strip() or DEFAULT_HOSPITAL_ID
+            return {"role": "Admin", "hospital_id": hid}
+        tok = _extract_ws_token(websocket)
+        if not tok:
+            return None
+        claims = verify_session_token(tok, cfg.auth_secret)
+        if claims is None:
+            return None
+        claims.setdefault("hospital_id", DEFAULT_HOSPITAL_ID)
+        return claims
+
     @app.websocket("/ws/dashboard")
     async def subscribe_dashboard_events(websocket: WebSocket) -> None:
-        """Global WebSocket stream pushing live transcripts, calls, and alerts to Dashboard."""
-        if cfg.enforce_access_control:
-            tok = _extract_ws_token(websocket)
-            if not tok or verify_session_token(tok, cfg.auth_secret) is None:
-                await websocket.close(code=4401, reason="Unauthorized")
-                return
+        """Global WebSocket stream pushing live transcripts, calls, and alerts strictly for caller's hospital."""
+        ws_claims = _require_ws_auth_claims = _require_ws_claims(websocket)
+        if ws_claims is None:
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+        ws_hid = _hospital_id_from(ws_claims)
 
         await websocket.accept()
         queue = manager.subscribe_events()
@@ -2038,13 +3520,16 @@ def create_app(
             await websocket.send_json(
                 {
                     "event_type": "dashboard.connected",
-                    "active_calls": len(manager.active_sessions),
+                    "hospital_id": ws_hid,
+                    "active_calls": sum(1 for s in manager.active_sessions.values() if s.hospital_id == ws_hid),
                 }
             )
             while True:
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=1.0)
-                    await websocket.send_json(item)
+                    ev_hid = str(item.get("hospital_id") or DEFAULT_HOSPITAL_ID)
+                    if ev_hid == ws_hid:
+                        await websocket.send_json(item)
                 except asyncio.TimeoutError:
                     await websocket.send_json({"event_type": "ping"})
         except WebSocketDisconnect:
@@ -2054,14 +3539,14 @@ def create_app(
 
     @app.websocket("/ws/calls/{call_id}/audio")
     async def stream_live_caller_audio(websocket: WebSocket, call_id: str) -> None:
-        """Stream live 16-bit PCM caller audio chunks in real time to browser Listen Live player."""
-        if cfg.enforce_access_control:
-            tok = _extract_ws_token(websocket)
-            if not tok or verify_session_token(tok, cfg.auth_secret) is None:
-                await websocket.close(code=4401, reason="Unauthorized")
-                return
+        """Stream live 16-bit PCM caller audio chunks in real time (own hospital only)."""
+        ws_claims = _require_ws_claims(websocket)
+        if ws_claims is None:
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+        ws_hid = _hospital_id_from(ws_claims)
 
-        session = manager.get_session(call_id)
+        session = manager.get_session(call_id, hospital_id=ws_hid)
         if session is None:
             await websocket.close(code=4404, reason="Call not found")
             return
@@ -2108,38 +3593,50 @@ def create_app(
     # -----------------------------------------------------------------
     @app.get("/human-transfers")
     async def list_human_transfers(request: Request) -> dict[str, Any]:
-        """List active calls requesting human pickup or currently bridged on laptop."""
-        _require_auth(request)
+        """List active calls requesting human pickup or currently bridged on laptop (own hospital only)."""
+        claims = _require_auth(request)
+        hid = _hospital_id_from(claims)
         active = [
             info
             for info in pending_laptop_transfers.values()
-            if info.get("call_id") in manager.calls_by_id
+            if (info.get("hospital_id") or DEFAULT_HOSPITAL_ID) == hid
+            and info.get("call_id") in manager.calls_by_id
             and manager.calls_by_id[info["call_id"]].state in ("CONNECTED", "STREAMING", "TRANSFER_PENDING")
         ]
-        return {"count": len(active), "transfers": active}
+        return {"count": len(active), "hospital_id": hid, "transfers": active}
 
     @app.post("/calls/{call_id}/human-bridge/hangup")
     async def hangup_human_bridge(request: Request, call_id: str) -> dict[str, Any]:
         """End a bridged/held human transfer call from the dispatcher laptop."""
-        _require_auth(request, ("Dispatcher", "Supervisor"))
-        session = manager.get_call(call_id)
-        pending_laptop_transfers.pop(call_id, None)
-        manager.broadcast_event({"event_type": "human_transfer.ended", "call_id": call_id})
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        session = manager.get_call(call_id, hospital_id=hid)
         if session is None:
             raise HTTPException(status_code=404, detail="Call not found")
+        pending_laptop_transfers.pop(call_id, None)
+        manager.broadcast_event({"event_type": "human_transfer.ended", "hospital_id": hid, "call_id": call_id})
         session.close_outbound_bridge()
         return {"status": "hung_up", "call_id": call_id}
 
     @app.websocket("/ws/dispatcher-bridge/{call_id}")
     async def dispatcher_laptop_audio_bridge(websocket: WebSocket, call_id: str) -> None:
         """Full-duplex 2-way voice bridge between dispatcher's laptop browser and caller's Exotel stream."""
-        if cfg.enforce_access_control:
-            tok = _extract_ws_token(websocket)
-            if not tok or verify_session_token(tok, cfg.auth_secret) is None:
-                await websocket.close(code=4401, reason="Unauthorized")
-                return
+        ws_claims = _require_ws_claims(websocket)
+        if ws_claims is None:
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+        if cfg.enforce_access_control and ws_claims.get("role") not in DISPATCH_ROLES:
+            await websocket.close(code=4403, reason="Forbidden")
+            return
+        ws_hid = _hospital_id_from(ws_claims)
 
-        session = manager.get_session(call_id) or manager.get_call(call_id)
+        session = manager.get_session(call_id, hospital_id=ws_hid) or manager.get_call(call_id, hospital_id=ws_hid)
+        if session is None:
+            for _ in range(15):
+                await asyncio.sleep(0.01)
+                session = manager.get_session(call_id, hospital_id=ws_hid) or manager.get_call(call_id, hospital_id=ws_hid)
+                if session is not None:
+                    break
         if session is None or session.state not in ("CONNECTED", "STREAMING", "TRANSFER_PENDING"):
             await websocket.close(code=4404, reason="Active call not found")
             return
@@ -2239,7 +3736,12 @@ def create_app(
     @app.websocket("/ws/transcripts/{session_id}")
     async def subscribe_transcripts(websocket: WebSocket, session_id: str) -> None:
         """Stream live partial, final, triage, and alert events for a session or call_id."""
-        session = manager.get_session(session_id)
+        ws_claims = _require_ws_claims(websocket)
+        if ws_claims is None:
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+        ws_hid = _hospital_id_from(ws_claims) if cfg.enforce_access_control else None
+        session = manager.get_session(session_id, hospital_id=ws_hid)
         if session is None:
             await websocket.close(code=4404, reason="Session not found")
             return
@@ -2286,6 +3788,7 @@ def create_app(
                         "event_type": "triage.updated",
                         "call_id": session.call_id,
                         "session_id": session.session_id,
+                        "hospital_id": session.hospital_id,
                         "triage": snapshot,
                     }
                 )
@@ -2300,7 +3803,7 @@ def create_app(
                 repeated_call_threshold=cfg.repeated_call_threshold,
             )
             session.flag_human_review(f"LLM scoring failed: {err_msg}")
-            _record_system_alert("scoring", err_msg, session.call_id)
+            _record_system_alert("scoring", err_msg, session.call_id, hospital_id=session.hospital_id)
             _sync_session_to_db(session)
 
     async def _start_sarvam_for_session(
@@ -2310,10 +3813,11 @@ def create_app(
         on_transcript_cb: Callable[[TranscriptUpdate], Any] | None = None,
     ) -> SarvamLiveSession | None:
         """Initialize and connect SarvamLiveSession with live triage & fallback rules."""
-        if not cfg.sarvam_enable_live_stt:
+        eff_cfg = _resolve_hospital_settings(session.hospital_id)
+        if not eff_cfg.sarvam_enable_live_stt:
             session.stt_status = "disabled"
             return None
-        if not cfg.sarvam_api_key and sarvam_session_factory is None:
+        if not eff_cfg.sarvam_api_key and sarvam_session_factory is None:
             session.stt_status = "unconfigured"
             return None
 
@@ -2322,10 +3826,10 @@ def create_app(
             session.handle_transcript_update(
                 update,
                 prior_non_emergency_calls=prior,
-                low_confidence_threshold=cfg.low_confidence_threshold,
-                min_speech_seconds=cfg.min_speech_seconds,
-                silent_rms_threshold=cfg.silent_rms_threshold,
-                repeated_call_threshold=cfg.repeated_call_threshold,
+                low_confidence_threshold=eff_cfg.low_confidence_threshold,
+                min_speech_seconds=eff_cfg.min_speech_seconds,
+                silent_rms_threshold=eff_cfg.silent_rms_threshold,
+                repeated_call_threshold=eff_cfg.repeated_call_threshold,
             )
             _sync_session_to_db(session)
             if update.is_final and active_llm_advisor is not None:
@@ -2338,14 +3842,14 @@ def create_app(
         def on_error(err: str) -> None:
             session.stt_error = err
             session.flag_human_review(err, stt_status="error")
-            _record_system_alert("transcription", err, session.call_id)
+            _record_system_alert("transcription", err, session.call_id, hospital_id=session.hospital_id)
 
         def on_reconnect(attempt: int) -> None:
             session.stt_reconnect_attempts = attempt
             session.stt_status = "reconnecting"
 
         sarvam_sess = factory(
-            cfg,
+            eff_cfg,
             session.sample_rate,
             language_hint,
             on_transcript,
@@ -2491,6 +3995,7 @@ def create_app(
         info = {
             "event_type": "human_transfer.requested",
             "call_id": sess.call_id,
+            "hospital_id": sess.hospital_id,
             "incident_id": incident_id or f"INC-{sess.call_id}",
             "callback_id": cb_id,
             "phone_number": phone_number or sess.from_number,
@@ -2503,12 +4008,13 @@ def create_app(
 
     @app.websocket("/ws/exotel")
     async def exotel_stream(websocket: WebSocket) -> None:
-        """Accept Exotel AgentStream WebSocket, transcribe live, filter, score, and persist."""
+        """Accept Exotel AgentStream WebSocket, route by dialled number, transcribe live & persist."""
         query_rate = websocket.query_params.get("sample-rate")
         sample_rate = _parse_sample_rate_param(query_rate, cfg.default_sample_rate)
 
         await websocket.accept()
-        session = manager.create_session(sample_rate=sample_rate)
+        q_hid = str(websocket.query_params.get("hospital_id") or "").strip() or DEFAULT_HOSPITAL_ID
+        session = manager.create_session(sample_rate=sample_rate, hospital_id=q_hid)
 
         sarvam_session: SarvamLiveSession | None = None
         outbound_pump_task: asyncio.Task[None] | None = None
@@ -2537,12 +4043,18 @@ def create_app(
                     else:
                         transferred = True
                         if session.stream_sid:
-                            await websocket.send_json({"event": "clear", "stream_sid": session.stream_sid})
+                            try:
+                                await websocket.send_json({"event": "clear", "stream_sid": session.stream_sid})
+                            except (WebSocketDisconnect, RuntimeError):
+                                pass
                         if sarvam_session is not None:
                             await sarvam_session.close(send_end=True)
                             if session.stt_status in ("streaming", "reconnecting"):
                                 session.stt_status = "completed"
-                        await websocket.close(code=1000, reason="transfer_to_human")
+                        try:
+                            await websocket.close(code=1000, reason="transfer_to_human")
+                        except (WebSocketDisconnect, RuntimeError):
+                            pass
                         break
 
                 try:
@@ -2563,6 +4075,10 @@ def create_app(
                     session.protocol = event.protocol
                     session.protocol_version = event.version
                 elif isinstance(event, StartEvent):
+                    session.hospital_id = _resolve_hospital_for_number(
+                        event.start.to_number,
+                        event.start.custom_parameters,
+                    )
                     session = manager.bind_call_id(session, event)
                     if outbound_pump_task is None:
                         outbound_pump_task = asyncio.create_task(_run_outbound_audio_pump(websocket, session))
@@ -2661,7 +4177,7 @@ def create_app(
             session.close_outbound_bridge()
             if was_transfer_active:
                 session.human_transfer_state = "ENDED"
-                manager.broadcast_event({"event_type": "human_transfer.ended", "call_id": session.call_id})
+                manager.broadcast_event({"event_type": "human_transfer.ended", "hospital_id": session.hospital_id, "call_id": session.call_id})
             if sarvam_session is not None:
                 await sarvam_session.close(send_end=stop_received or transferred)
                 if session.stt_status in ("streaming", "reconnecting"):
@@ -2695,7 +4211,7 @@ def create_app(
         sample_rate = _parse_sample_rate_param(query_rate, cfg.default_sample_rate)
         await websocket.accept()
 
-        session = manager.create_session(sample_rate=sample_rate)
+        session = manager.create_session(sample_rate=sample_rate, hospital_id=DEFAULT_HOSPITAL_ID)
         sarvam_session: SarvamLiveSession | None = None
         outbound_pump_task: asyncio.Task[None] | None = None
         pending_llm_tasks: set[asyncio.Task[None]] = set()
@@ -2765,12 +4281,18 @@ def create_app(
                 repo.set_confirmation_state(
                     incident_id=cb_row["incident_id"],
                     confirmation_state=decision.confirmation_state,
+                    hospital_id=str(cb_row.get("hospital_id") or session.hospital_id),
                     actor=source_tag,
                     reason=decision.detail,
                 )
 
             if decision.alert_dispatcher:
-                _record_system_alert("voice_callback", decision.detail, str(cb_row.get("call_id") or ""))
+                _record_system_alert(
+                    "voice_callback",
+                    decision.detail,
+                    str(cb_row.get("call_id") or ""),
+                    hospital_id=str(cb_row.get("hospital_id") or session.hospital_id),
+                )
 
             use_laptop = (str(websocket.query_params.get("transfer_mode") or cfg.human_transfer_mode or "pstn")).lower() == "laptop"
             done_now = (decision.transfer_to_human and not use_laptop) or decision.outcome in (
@@ -2818,18 +4340,21 @@ def create_app(
             if worsening:
                 responded = True
                 if cb_row.get("incident_id"):
-                    inc = repo.get_incident(cb_row["incident_id"])
+                    cb_hid = str(cb_row.get("hospital_id") or session.hospital_id)
+                    inc = repo.get_incident(cb_row["incident_id"], hospital_id=cb_hid)
                     if inc is not None and int(inc.get("medical_score", 0)) < max(85, score_val):
                         repo.override_incident_score(
                             incident_id=inc["incident_id"],
                             new_score=max(85, score_val),
                             dispatcher_name="AI_CALLBACK_WORSENING",
                             reason=f"Caller reported worsening symptoms during callback: {text_en[:120]} ({', '.join(reasons)})",
+                            hospital_id=cb_hid,
                         )
                 _record_system_alert(
                     "voice_callback",
                     f"Worsening symptoms reported during AI callback: '{text_en[:100]}' — transferring to human!",
                     str(cb_row.get("call_id") or ""),
+                    hospital_id=str(cb_row.get("hospital_id") or session.hospital_id),
                 )
                 use_laptop = (str(websocket.query_params.get("transfer_mode") or cfg.human_transfer_mode or "pstn")).lower() == "laptop"
                 cb_row = _emit_callback_update(
@@ -2948,14 +4473,15 @@ def create_app(
                     if cb_row is None and event.start.call_sid:
                         cb_row = repo.get_voice_callback_by_exotel_sid(event.start.call_sid)
                     if cb_row is not None:
+                        session.hospital_id = str(cb_row.get("hospital_id") or DEFAULT_HOSPITAL_ID)
                         session.callback_id = cb_row["id"]
                         if not session.from_number:
                             session.from_number = str(cb_row.get("phone_number") or "")
                         lang = cb_row.get("language_code") or "en-IN"
-                        inc = repo.get_incident(cb_row["incident_id"]) if cb_row.get("incident_id") else None
+                        inc = repo.get_incident(cb_row["incident_id"], hospital_id=session.hospital_id) if cb_row.get("incident_id") else None
                         if inc and lang in ("", "auto"):
                             lang = inc.get("detected_language") or "en-IN"
-                        ambs = repo.list_ambulances()
+                        ambs = repo.list_ambulances(hospital_id=session.hospital_id)
                         free_count = sum(1 for a in ambs if a.get("availability"))
                         inc_for_script = inc or {
                             "medical_level": cb_row.get("medical_level", 3),
@@ -3033,7 +4559,7 @@ def create_app(
             session.close_outbound_bridge()
             if was_transfer_active:
                 session.human_transfer_state = "ENDED"
-                manager.broadcast_event({"event_type": "human_transfer.ended", "call_id": session.call_id})
+                manager.broadcast_event({"event_type": "human_transfer.ended", "hospital_id": session.hospital_id, "call_id": session.call_id})
             if sarvam_session is not None:
                 await sarvam_session.close(send_end=stop_received or transferred)
             if cb_row is not None and not responded and not transferred:
@@ -3041,6 +4567,7 @@ def create_app(
                     "voice_callback",
                     f"Caller silent or disconnected without input on AI callback ({cb_row['id']}) — request NOT cancelled; retry queued.",
                     str(cb_row.get("call_id") or ""),
+                    hospital_id=str(cb_row.get("hospital_id") or session.hospital_id),
                 )
                 _emit_callback_update(
                     repo.update_voice_callback(

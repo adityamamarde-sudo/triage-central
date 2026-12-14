@@ -590,3 +590,81 @@ async def default_exotel_users_fetcher(settings: Settings) -> list[dict[str, Any
         }
         for idx, num in enumerate(fallback_nums)
     ]
+
+
+async def dial_ambulance_driver(
+    settings: Settings,
+    *,
+    to_driver_phone: str,
+    from_monitor_phone: str = "",
+    ambulance_id: str = "",
+) -> CallbackDialResult:
+    """Call an ambulance driver directly from the dispatch monitor via Exotel (or simulate if unconfigured)."""
+    driver_phone = (to_driver_phone or "").strip()
+    if not driver_phone:
+        return CallbackDialResult(
+            ok=False,
+            exotel_call_sid="",
+            status="FAILED",
+            error="Driver phone number is missing on this ambulance record",
+            mode="none",
+        )
+
+    desk_phone = (from_monitor_phone or "").strip()
+    if not desk_phone and settings.human_agent_numbers:
+        desk_phone = settings.human_agent_numbers.split(",")[0].strip()
+
+    if (
+        not settings.exotel_account_sid
+        or not settings.exotel_api_key
+        or not settings.exotel_api_token
+        or not settings.exotel_caller_id
+        or not desk_phone
+    ):
+        mock_sid = f"MOCK-DRV-{uuid.uuid4().hex[:10].upper()}"
+        logger.info("Simulated monitor-to-driver call amb=%s driver=%s sid=%s", ambulance_id, driver_phone, mock_sid)
+        return CallbackDialResult(
+            ok=True,
+            exotel_call_sid=mock_sid,
+            status="SIMULATED",
+            mode="mock",
+            request_payload={"From": desk_phone or "monitor", "To": driver_phone},
+        )
+
+    subdomain = _normalize_subdomain(settings.exotel_subdomain)
+    url = f"https://{subdomain}/v1/Accounts/{settings.exotel_account_sid}/Calls/connect.json"
+    form_data: dict[str, Any] = {
+        "From": desk_phone,
+        "To": driver_phone,
+        "CallerId": settings.exotel_caller_id,
+        "CustomField": f"ambulance_id={ambulance_id}"[:120],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(
+                url,
+                auth=(settings.exotel_api_key, settings.exotel_api_token),
+                data=form_data,
+            )
+            if getattr(resp, "status_code", 200) >= 400:
+                detail = (getattr(resp, "text", "") or "")[:240] or f"HTTP {resp.status_code}"
+                raise RuntimeError(f"Exotel HTTP {resp.status_code}: {detail}")
+            data = resp.json() if resp.content else {}
+        call_obj = data.get("Call") or data.get("call") or data
+        sid = str(call_obj.get("Sid") or call_obj.get("sid") or "")
+        return CallbackDialResult(
+            ok=True,
+            exotel_call_sid=sid,
+            status="RINGING",
+            mode="exotel",
+            request_payload=dict(form_data),
+        )
+    except Exception as exc:
+        logger.warning("Monitor-to-driver Exotel call failed amb=%s: %s", ambulance_id, exc)
+        return CallbackDialResult(
+            ok=False,
+            exotel_call_sid="",
+            status="FAILED",
+            error=str(exc),
+            mode="exotel",
+        )

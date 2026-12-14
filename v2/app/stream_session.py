@@ -51,6 +51,7 @@ class CallStreamSession:
     session_id: str
     output_dir: Path
     sample_rate: int = 8000
+    hospital_id: str = "HOSP-DEFAULT"
     call_id: str = ""
     state: str = "CONNECTED"
     protocol: str = "CallStream"
@@ -153,9 +154,21 @@ class CallStreamSession:
         self.call_sid = meta.call_sid
         self.call_id = str(meta.custom_parameters.get("call_id") or meta.call_sid or self.session_id)
         self.account_sid = meta.account_sid
-        self.from_number = meta.from_number
+        raw_orig = (
+            meta.custom_parameters.get("original_caller")
+            or meta.custom_parameters.get("OriginalCaller")
+            or meta.custom_parameters.get("P-Asserted-Identity")
+            or meta.custom_parameters.get("p_asserted_identity")
+            or meta.from_number
+        )
+        orig_str = str(raw_orig or "").strip()
+        if orig_str.lower().startswith("sip:") and "@" in orig_str:
+            orig_str = orig_str[4:].split("@", 1)[0].strip()
+        self.from_number = orig_str
         self.to_number = meta.to_number
         self.custom_parameters = dict(meta.custom_parameters)
+        if self.from_number and not self.custom_parameters.get("original_caller"):
+            self.custom_parameters["original_caller"] = self.from_number
         self.priority_customer = str(meta.custom_parameters.get("priority_customer", "")).lower() in {
             "1",
             "true",
@@ -339,6 +352,7 @@ class CallStreamSession:
 
         event_record = {
             **update.to_dict(),
+            "hospital_id": self.hospital_id,
             "call_id": self.call_id,
             "session_id": self.session_id,
             "received_during_stream": self.state == "STREAMING",
@@ -461,6 +475,7 @@ class CallStreamSession:
     def to_summary(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of this call session."""
         return {
+            "hospital_id": self.hospital_id,
             "call_id": self.call_id,
             "session_id": self.session_id,
             "state": self.state,
@@ -555,13 +570,19 @@ class SessionManager:
             except asyncio.QueueFull:
                 pass
 
-    def create_session(self, sample_rate: int | None = None) -> CallStreamSession:
-        """Allocate and register a new provisional stream session."""
+    def create_session(
+        self,
+        sample_rate: int | None = None,
+        *,
+        hospital_id: str = "HOSP-DEFAULT",
+    ) -> CallStreamSession:
+        """Allocate and register a new provisional stream session scoped to a hospital."""
         session_id = uuid.uuid4().hex[:12]
         session = CallStreamSession(
             session_id=session_id,
             output_dir=self.output_dir,
             sample_rate=sample_rate or self.default_sample_rate,
+            hospital_id=hospital_id or "HOSP-DEFAULT",
             _on_event_callback=self.broadcast_event,
         )
         self.active_sessions[session_id] = session
@@ -597,6 +618,7 @@ class SessionManager:
             self.broadcast_event(
                 {
                     "event_type": "call.started",
+                    "hospital_id": existing.hospital_id,
                     "call_id": existing.call_id,
                     "session_id": existing.session_id,
                     "from": existing.from_number,
@@ -611,6 +633,7 @@ class SessionManager:
         self.broadcast_event(
             {
                 "event_type": "call.started",
+                "hospital_id": provisional_session.hospital_id,
                 "call_id": provisional_session.call_id,
                 "session_id": provisional_session.session_id,
                 "from": provisional_session.from_number,
@@ -635,6 +658,7 @@ class SessionManager:
         self.broadcast_event(
             {
                 "event_type": "call.ended",
+                "hospital_id": session.hospital_id,
                 "call_id": session.call_id,
                 "session_id": session.session_id,
                 "state": session.state,
@@ -644,21 +668,31 @@ class SessionManager:
             }
         )
 
-    def get_session(self, session_id: str) -> CallStreamSession | None:
-        """Look up a session by session_id or call_id."""
+    def get_session(self, session_id: str, *, hospital_id: str | None = None) -> CallStreamSession | None:
+        """Look up a session by session_id or call_id, optionally scoped to hospital_id."""
+        found: CallStreamSession | None = None
         if session_id in self.active_sessions:
-            return self.active_sessions[session_id]
-        if session_id in self.calls_by_id:
-            return self.calls_by_id[session_id]
-        for session in self.completed_sessions:
-            if session.session_id == session_id:
-                return session
-        return None
+            found = self.active_sessions[session_id]
+        elif session_id in self.calls_by_id:
+            found = self.calls_by_id[session_id]
+        else:
+            for session in self.completed_sessions:
+                if session.session_id == session_id:
+                    found = session
+                    break
+        if found is not None and hospital_id is not None and found.hospital_id != hospital_id:
+            return None
+        return found
 
-    def get_call(self, call_id: str) -> CallStreamSession | None:
-        """Look up the canonical session keyed by call_id."""
-        return self.calls_by_id.get(call_id)
+    def get_call(self, call_id: str, *, hospital_id: str | None = None) -> CallStreamSession | None:
+        """Look up the canonical session keyed by call_id, optionally scoped to hospital_id."""
+        found = self.calls_by_id.get(call_id)
+        if found is not None and hospital_id is not None and found.hospital_id != hospital_id:
+            return None
+        return found
 
-    def get_live_calls(self) -> list[CallStreamSession]:
-        """Return all calls currently live (connected, streaming, or pending transfer)."""
-        return list(self.active_sessions.values())
+    def get_live_calls(self, *, hospital_id: str | None = None) -> list[CallStreamSession]:
+        """Return all calls currently live (optionally filtered by hospital_id)."""
+        if hospital_id is None:
+            return list(self.active_sessions.values())
+        return [s for s in self.active_sessions.values() if s.hospital_id == hospital_id]

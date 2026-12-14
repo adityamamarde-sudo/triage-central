@@ -797,6 +797,19 @@ textarea {
 }
 .tc-amb-pin.available { background: #2563eb; }
 .tc-amb-pin.busy { background: #475569; }
+.tc-hosp-pin {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  font-weight: 900;
+  font-size: 0.9rem;
+  color: #fff;
+  background: #dc2626;
+  border: 2px solid #fff;
+  box-shadow: 0 3px 12px rgba(220, 38, 38, 0.55);
+}
 
 .tc-popup {
   color: #0f172a;

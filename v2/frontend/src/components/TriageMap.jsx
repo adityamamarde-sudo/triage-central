@@ -14,6 +14,7 @@ function urgencyColor(score, status) {
 }
 
 export default function TriageMap({
+  hospital,
   incidents,
   ambulances,
   selectedIncident,
@@ -83,13 +84,32 @@ export default function TriageMap({
 
     layerGroup.clearLayers()
 
+    // Draw hospital base location marker
+    if (hospital && hospital.lat != null && hospital.lon != null) {
+      const hospIcon = L.divIcon({
+        className: 'tc-map-pin-wrapper',
+        html: `<div class="tc-hosp-pin" title="${hospital.name || 'Hospital Base'}"><span>H+</span></div>`,
+        iconSize: [32, 32],
+        iconAnchor: [16, 16],
+      })
+      const hMarker = L.marker([Number(hospital.lat), Number(hospital.lon)], { icon: hospIcon })
+      hMarker.bindPopup(
+        `<div class="tc-popup">
+          <strong>${hospital.name || 'Hospital'}</strong><br/>
+          ${hospital.address ? `${hospital.address}<br/>` : ''}${hospital.city || ''}<br/>
+          GPS: ${Number(hospital.lat).toFixed(5)}, ${Number(hospital.lon).toFixed(5)}
+        </div>`
+      )
+      hMarker.addTo(layerGroup)
+    }
+
     // Draw ambulance markers
     for (const amb of ambulances || []) {
       if (amb.lat == null || amb.lon == null) continue
       const isAvailable = Boolean(amb.availability)
       const icon = L.divIcon({
         className: 'tc-map-pin-wrapper',
-        html: `<div class="tc-amb-pin ${isAvailable ? 'available' : 'busy'}" title="${amb.id}">
+        html: `<div class="tc-amb-pin ${isAvailable ? 'available' : 'busy'}" title="${amb.id} (${amb.registration_number || amb.unit_name})">
           <span>${isAvailable ? 'A' : 'D'}</span>
         </div>`,
         iconSize: [28, 28],
@@ -100,8 +120,11 @@ export default function TriageMap({
       marker.bindPopup(
         `<div class="tc-popup">
           <strong>${amb.id} (${amb.vehicle_type || 'BLS'})</strong><br/>
+          ${amb.registration_number ? `Reg: <b>${amb.registration_number}</b><br/>` : ''}
+          Unit: ${amb.unit_name || 'Sector'}<br/>
+          ${amb.driver_name || amb.driver_phone ? `Driver: ${amb.driver_name || 'Crew'} ${amb.driver_phone ? `(${amb.driver_phone})` : ''}<br/>` : ''}
           Status: <b>${isAvailable ? 'available' : 'dispatched'}</b><br/>
-          Unit: ${amb.unit_name || 'Sector'}
+          Live GPS: ${Number(amb.lat).toFixed(5)}, ${Number(amb.lon).toFixed(5)}
         </div>`
       )
       marker.addTo(layerGroup)
@@ -206,7 +229,7 @@ export default function TriageMap({
         hadCoords: false,
       }
     }
-  }, [incidents, ambulances, selectedIncident, onSelectIncident, myLocation])
+  }, [hospital, incidents, ambulances, selectedIncident, onSelectIncident, myLocation])
 
   useEffect(() => {
     if (!isFullscreen) return undefined

@@ -278,6 +278,7 @@ class SmsQueueService:
         context: dict[str, Any] | None = None,
         incident_id: str | None = None,
         call_id: str | None = None,
+        hospital_id: str = "HOSP-DEFAULT",
         actor: str = "SYSTEM",
         body_override: str | None = None,
     ) -> dict[str, Any]:
@@ -287,6 +288,7 @@ class SmsQueueService:
         sender_id = resolve_sender_id(self.settings)
 
         row = self.repository.create_sms_message(
+            hospital_id=hospital_id,
             incident_id=incident_id,
             call_id=call_id,
             to_phone=to_phone,

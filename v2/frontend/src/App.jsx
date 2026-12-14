@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Ambulance,
+  Building2,
   CheckCircle2,
   ClipboardList,
   Crosshair,
@@ -243,6 +244,70 @@ export default function App() {
   const [auditModalOpen, setAuditModalOpen] = useState(false)
   const [patientsModalOpen, setPatientsModalOpen] = useState(false)
   const [recordingsModalOpen, setRecordingsModalOpen] = useState(false)
+  const [hospitalModalOpen, setHospitalModalOpen] = useState(false)
+
+  // Phase 11 Multi-Hospital Tenant state
+  const [hospitalInfo, setHospitalInfo] = useState(null)
+  const [hospitalApprovals, setHospitalApprovals] = useState([])
+  const [hospitalStaff, setHospitalStaff] = useState([])
+  const [hospPhonesInput, setHospPhonesInput] = useState('')
+  const [hospAgentNumbersInput, setHospAgentNumbersInput] = useState('')
+  const [hospSarvamKey, setHospSarvamKey] = useState('')
+  const [hospNameInput, setHospNameInput] = useState('')
+  const [hospCityInput, setHospCityInput] = useState('')
+  const [hospAddressInput, setHospAddressInput] = useState('')
+  const [hospLatInput, setHospLatInput] = useState('18.5204')
+  const [hospLonInput, setHospLonInput] = useState('73.8567')
+  const [hospPhoneMode, setHospPhoneMode] = useState('exotel_number')
+  const [hospPublicNumber, setHospPublicNumber] = useState('')
+  const [hospVirtualNumber, setHospVirtualNumber] = useState('')
+  const [hospSipUri, setHospSipUri] = useState('')
+  const [hospFallbackNums, setHospFallbackNums] = useState('')
+  const [onboardingStatus, setOnboardingStatus] = useState(null)
+  const [onboardingTestResult, setOnboardingTestResult] = useState(null)
+  const [csvPatientsText, setCsvPatientsText] = useState('phone_number,name,priority_flag\n+919820011001,Asha Joshi,true\n+919820011002,Rohan Kulkarni,false')
+  const [hospTab, setHospTab] = useState('details')
+  const [mapPickTarget, setMapPickTarget] = useState('')
+  const [dbOverview, setDbOverview] = useState(null)
+  const [hospitalEmployees, setHospitalEmployees] = useState([])
+  const [newEmpName, setNewEmpName] = useState('')
+  const [newEmpPhone, setNewEmpPhone] = useState('')
+  const [newEmpRole, setNewEmpRole] = useState('Duty Doctor')
+  const [newEmpDept, setNewEmpDept] = useState('Emergency')
+  const [newStaffUser, setNewStaffUser] = useState('')
+  const [newStaffPass, setNewStaffPass] = useState('')
+  const [newStaffName, setNewStaffName] = useState('')
+  const [newStaffRole, setNewStaffRole] = useState('Dispatcher')
+  const [newStaffAmbId, setNewStaffAmbId] = useState('')
+  const [newAmbId, setNewAmbId] = useState('')
+  const [newAmbName, setNewAmbName] = useState('')
+  const [newAmbType, setNewAmbType] = useState('ALS')
+  const [newAmbRegNumber, setNewAmbRegNumber] = useState('')
+  const [newAmbDriverName, setNewAmbDriverName] = useState('')
+  const [newAmbDriverPhone, setNewAmbDriverPhone] = useState('')
+  const [newAmbLat, setNewAmbLat] = useState('18.5204')
+  const [newAmbLon, setNewAmbLon] = useState('73.8567')
+  const [gpsEditAmbId, setGpsEditAmbId] = useState('')
+  const [gpsEditLat, setGpsEditLat] = useState('')
+  const [gpsEditLon, setGpsEditLon] = useState('')
+  const [ruleApproverName, setRuleApproverName] = useState('')
+  const [ruleFollowupSec, setRuleFollowupSec] = useState('600')
+  const [newHospName, setNewHospName] = useState('')
+  const [newHospCity, setNewHospCity] = useState('Pune')
+  const [newHospPhone, setNewHospPhone] = useState('')
+  const [newHospAdminUser, setNewHospAdminUser] = useState('')
+  const [newHospAdminPass, setNewHospAdminPass] = useState('')
+  const [webhooks, setWebhooks] = useState([])
+  const [webhookDeliveries, setWebhookDeliveries] = useState([])
+  const [whName, setWhName] = useState('Hospital HMS')
+  const [whUrl, setWhUrl] = useState('')
+  const [whSecret, setWhSecret] = useState('')
+  const [opsUsage, setOpsUsage] = useState(null)
+  const [backupsList, setBackupsList] = useState([])
+  const [demoRequestsList, setDemoRequestsList] = useState([])
+  const [planTier, setPlanTier] = useState('starter')
+  const [billingStatus, setBillingStatus] = useState('trial')
+  const [monthlyQuota, setMonthlyQuota] = useState('500')
 
   // Custom / Mic audio simulation form
   const [simPhone, setSimPhone] = useState('+919820012345')
@@ -308,7 +373,7 @@ export default function App() {
   const loadDashboardData = useCallback(async () => {
     if (!token || !user) return
     try {
-      const [h, al, q, lc, cAll, ambs, pts, logs, recs, fups, smsRes, cbRes, htRes, empRes] = await Promise.all([
+      const [h, al, q, lc, cAll, ambs, pts, logs, recs, fups, smsRes, cbRes, htRes, empRes, hospRes] = await Promise.all([
         apiFetch('/health', {}, token),
         apiFetch('/alerts', {}, token),
         apiFetch('/queue?include_dispatched=true', {}, token),
@@ -323,7 +388,64 @@ export default function App() {
         apiFetch('/voice-callbacks?limit=60', {}, token),
         apiFetch('/human-transfers', {}, token),
         apiFetch('/employees/active?include_inactive=true', {}, token).catch(() => ({ employees: [] })),
+        apiFetch('/hospitals/current', {}, token).catch(() => null),
       ])
+      if (hospRes?.hospital) {
+        setHospitalInfo(hospRes.hospital)
+        setHospitalApprovals(hospRes.rules_approvals || [])
+        setHospNameInput(hospRes.hospital.name || '')
+        setHospCityInput(hospRes.hospital.city || 'Pune')
+        setHospAddressInput(hospRes.hospital.address || '')
+        if (hospRes.hospital.lat != null) setHospLatInput(String(hospRes.hospital.lat))
+        if (hospRes.hospital.lon != null) setHospLonInput(String(hospRes.hospital.lon))
+        setHospPhoneMode(hospRes.hospital.phone_mode || 'exotel_number')
+        setHospPublicNumber(hospRes.hospital.public_helpline_number || '')
+        setHospVirtualNumber(hospRes.hospital.exotel_virtual_number || '')
+        setHospSipUri(hospRes.hospital.sip_pbx_uri || '')
+        setHospFallbackNums(hospRes.hospital.fallback_pstn_numbers || '')
+        setHospPhonesInput((hospRes.hospital.phone_numbers || []).join(', '))
+        setHospAgentNumbersInput(hospRes.hospital.human_agent_numbers || '')
+      }
+      apiFetch('/hospitals/current/employees?include_inactive=true', {}, token)
+        .then((de) => setHospitalEmployees(de.employees || []))
+        .catch(() => {})
+      apiFetch('/hospitals/current/database-overview', {}, token)
+        .then((ov) => setDbOverview(ov))
+        .catch(() => {})
+      apiFetch('/hospitals/current/onboarding-status', {}, token)
+        .then((onb) => setOnboardingStatus(onb))
+        .catch(() => {})
+      if (user.role === 'Admin' || user.role === 'Supervisor' || user.role === 'Dispatcher') {
+        apiFetch('/api/v1/integration/webhooks/deliveries?limit=15', {}, token)
+          .then((d) => setWebhookDeliveries(d.deliveries || []))
+          .catch(() => {})
+      }
+      if (user.role === 'Admin' || user.role === 'Supervisor') {
+        apiFetch('/api/v1/integration/webhooks', {}, token)
+          .then((w) => setWebhooks(w.webhooks || []))
+          .catch(() => {})
+        apiFetch('/ops/backups?limit=10', {}, token)
+          .then((b) => setBackupsList(b.backups || []))
+          .catch(() => {})
+        apiFetch('/ops/demo-requests?limit=20', {}, token)
+          .then((dr) => setDemoRequestsList(dr.demo_requests || []))
+          .catch(() => {})
+      }
+      apiFetch('/ops/usage', {}, token)
+        .then((u) => {
+          setOpsUsage(u)
+          if (u?.subscription) {
+            setPlanTier(u.subscription.plan_tier || 'starter')
+            setBillingStatus(u.subscription.billing_status || 'trial')
+            setMonthlyQuota(String(u.subscription.monthly_call_quota ?? 500))
+          }
+        })
+        .catch(() => {})
+      if (user.role === 'Admin' || user.role === 'Supervisor') {
+        apiFetch('/hospitals/current/staff', {}, token)
+          .then((st) => setHospitalStaff(st.staff || []))
+          .catch(() => {})
+      }
       setHealth(h)
       setAlerts(al.alerts || [])
       setQueue(q.items || [])
@@ -553,7 +675,9 @@ export default function App() {
     return voiceCallbacks.filter((c) => c.incident_id === selectedIncident.incident_id)
   }, [selectedIncident, voiceCallbacks])
 
-  const canModify = user?.role !== 'ReadOnly'
+  const canAdmin = user?.role === 'Admin' || user?.role === 'Supervisor'
+  const canCrewAct = canAdmin || user?.role === 'Dispatcher' || user?.role === 'AmbulanceCrew'
+  const canModify = canAdmin || user?.role === 'Dispatcher'
 
   // Sync location inputs and default ambulance when selection changes
   useEffect(() => {
@@ -899,6 +1023,362 @@ export default function App() {
       await loadDashboardData()
     } catch (err) {
       notify(`Follow-up error: ${err.message}`)
+    }
+  }
+
+  async function handleUpdateHospitalSettings(e) {
+    e.preventDefault()
+    try {
+      const phones = hospPhonesInput
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const body = {
+        name: hospNameInput.trim() || undefined,
+        city: hospCityInput.trim() || undefined,
+        address: hospAddressInput.trim(),
+        lat: hospLatInput.trim() !== '' ? Number(hospLatInput) : undefined,
+        lon: hospLonInput.trim() !== '' ? Number(hospLonInput) : undefined,
+        phone_mode: hospPhoneMode,
+        public_helpline_number: hospPublicNumber.trim(),
+        exotel_virtual_number: hospVirtualNumber.trim(),
+        sip_pbx_uri: hospSipUri.trim(),
+        fallback_pstn_numbers: hospFallbackNums.trim() || hospAgentNumbersInput.trim(),
+        phone_numbers: phones,
+        human_agent_numbers: hospAgentNumbersInput.trim() || hospFallbackNums.trim(),
+      }
+      if (hospSarvamKey.trim()) body.sarvam_api_key = hospSarvamKey.trim()
+      await apiFetch('/hospitals/current', { method: 'PUT', body: JSON.stringify(body) }, token)
+      setHospSarvamKey('')
+      notify('Updated hospital details, phone setup & failover staff numbers')
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Hospital update failed: ${err.message}`)
+    }
+  }
+
+  async function handleImportPatientsCsv(e) {
+    e.preventDefault()
+    if (!csvPatientsText.trim()) return
+    try {
+      const res = await apiFetch(
+        '/patients/import-csv',
+        { method: 'POST', body: JSON.stringify({ csv_text: csvPatientsText }) },
+        token
+      )
+      notify(`Imported ${res.imported_count} registered patients (${res.skipped_count} skipped)`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`CSV import failed: ${err.message}`)
+    }
+  }
+
+  async function handleRunOnboardingTestCall() {
+    try {
+      const res = await apiFetch('/hospitals/current/test-call', { method: 'POST', body: JSON.stringify({}) }, token)
+      setOnboardingTestResult(res)
+      notify(
+        `Onboarding test call passed: routed=${res.routed_hospital_id}, caller preserved=${res.preserved_caller_number}`
+      )
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Onboarding test call failed: ${err.message}`)
+    }
+  }
+
+  async function handleAddHospitalStaff(e) {
+    e.preventDefault()
+    try {
+      await apiFetch(
+        '/hospitals/current/staff',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            username: newStaffUser.trim(),
+            password: newStaffPass,
+            display_name: newStaffName.trim() || newStaffUser.trim(),
+            role: newStaffRole,
+            assigned_ambulance_id: newStaffRole === 'AmbulanceCrew' ? newStaffAmbId.trim() : '',
+          }),
+        },
+        token
+      )
+      setNewStaffUser('')
+      setNewStaffPass('')
+      setNewStaffName('')
+      setNewStaffAmbId('')
+      notify(`Added ${newStaffRole} user`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Add staff error: ${err.message}`)
+    }
+  }
+
+  async function handleAddHospitalAmbulance(e) {
+    e.preventDefault()
+    try {
+      await apiFetch(
+        '/ambulances',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            ambulance_id: newAmbId.trim(),
+            unit_name: newAmbName.trim() || newAmbId.trim(),
+            vehicle_type: newAmbType.trim() || 'ALS',
+            registration_number: newAmbRegNumber.trim(),
+            driver_name: newAmbDriverName.trim(),
+            driver_phone: newAmbDriverPhone.trim(),
+            lat: Number(newAmbLat),
+            lon: Number(newAmbLon),
+          }),
+        },
+        token
+      )
+      setNewAmbId('')
+      setNewAmbName('')
+      setNewAmbRegNumber('')
+      setNewAmbDriverName('')
+      setNewAmbDriverPhone('')
+      notify(`Registered ambulance ${newAmbId.trim()} on map`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Add ambulance error: ${err.message}`)
+    }
+  }
+
+  async function handleUpdateAmbulanceGps(ambId, nextLat, nextLon) {
+    try {
+      await apiFetch(
+        `/ambulances/${ambId}/location`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ lat: Number(nextLat), lon: Number(nextLon) }),
+        },
+        token
+      )
+      setGpsEditAmbId('')
+      notify(`Live GPS updated for ${ambId} (${Number(nextLat).toFixed(4)}, ${Number(nextLon).toFixed(4)})`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`GPS update failed: ${err.message}`)
+    }
+  }
+
+  async function handleCallAmbulanceDriver(amb) {
+    try {
+      const res = await apiFetch(
+        `/ambulances/${amb.id}/call-driver`,
+        { method: 'POST', body: JSON.stringify({}) },
+        token
+      )
+      notify(`Monitor calling ${amb.driver_name || amb.id} at ${res.driver_phone} (${res.status})`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Driver call error: ${err.message}`)
+    }
+  }
+
+  async function handleAddDirectoryEmployee(e) {
+    e.preventDefault()
+    try {
+      await apiFetch(
+        '/hospitals/current/employees',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: newEmpName.trim(),
+            phone_number: newEmpPhone.trim(),
+            role_title: newEmpRole.trim() || 'Duty Officer',
+            department: newEmpDept.trim() || 'Emergency',
+          }),
+        },
+        token
+      )
+      setNewEmpName('')
+      setNewEmpPhone('')
+      notify(`Added forwarding employee ${newEmpName.trim()}`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Add employee failed: ${err.message}`)
+    }
+  }
+
+  async function handleToggleDirectoryEmployee(emp) {
+    try {
+      await apiFetch(
+        `/hospitals/current/employees/${emp.id}`,
+        { method: 'PATCH', body: JSON.stringify({ active: !emp.active }) },
+        token
+      )
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Employee update failed: ${err.message}`)
+    }
+  }
+
+  async function handleDeleteDirectoryEmployee(empId) {
+    try {
+      await apiFetch(`/hospitals/current/employees/${empId}`, { method: 'DELETE' }, token)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Employee delete failed: ${err.message}`)
+    }
+  }
+
+  async function handleRecordRulesApproval(e) {
+    e.preventDefault()
+    try {
+      await apiFetch(
+        '/hospitals/current/rules-approval',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            approved_by: ruleApproverName.trim() || user?.display_name || 'Clinical Lead',
+            followup_interval_seconds: Number(ruleFollowupSec) || 600,
+            notes: 'Clinician approved priority queue & safety rules for this hospital',
+          }),
+        },
+        token
+      )
+      setRuleApproverName('')
+      notify('Recorded clinician rules approval')
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Approval error: ${err.message}`)
+    }
+  }
+
+  async function handleOnboardNewHospital(e) {
+    e.preventDefault()
+    try {
+      const res = await apiFetch(
+        '/hospitals',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: newHospName.trim(),
+            city: newHospCity.trim() || 'Pune',
+            phone_numbers: newHospPhone ? [newHospPhone.trim()] : [],
+            admin_username: newHospAdminUser.trim(),
+            admin_password: newHospAdminPass,
+          }),
+        },
+        token
+      )
+      setNewHospName('')
+      setNewHospPhone('')
+      setNewHospAdminUser('')
+      setNewHospAdminPass('')
+      notify(`Onboarded isolated hospital ${res.hospital?.hospital_id} (${res.hospital?.name})`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Onboard error: ${err.message}`)
+    }
+  }
+
+  async function handleAddWebhook(e) {
+    e.preventDefault()
+    try {
+      const res = await apiFetch(
+        '/api/v1/integration/webhooks',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: whName.trim() || 'Hospital HMS Webhook',
+            target_url: whUrl.trim(),
+            signing_secret: whSecret.trim(),
+          }),
+        },
+        token
+      )
+      setWhUrl('')
+      setWhSecret('')
+      notify(`Registered signed webhook ${res.webhook?.id}`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Webhook error: ${err.message}`)
+    }
+  }
+
+  async function handleTestWebhook() {
+    try {
+      const res = await apiFetch('/api/v1/integration/webhooks/test', { method: 'POST', body: JSON.stringify({}) }, token)
+      notify(`Queued ${res.queued_count} signed test webhook(s)`)
+      setTimeout(loadDashboardData, 350)
+    } catch (err) {
+      notify(`Test webhook error: ${err.message}`)
+    }
+  }
+
+  async function handleDeleteWebhook(whId) {
+    try {
+      await apiFetch(`/api/v1/integration/webhooks/${whId}`, { method: 'DELETE' }, token)
+      notify(`Deleted webhook ${whId}`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Delete error: ${err.message}`)
+    }
+  }
+
+  async function handleDownloadIntegrationCsv(kind) {
+    try {
+      const resp = await fetch(`/api/v1/integration/${kind}/export.csv`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const text = await resp.text()
+      const blob = new Blob([text], { type: 'text/csv;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${kind}_${user?.hospital_id || 'export'}.csv`
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      notify(`CSV export error: ${err.message}`)
+    }
+  }
+
+  async function handleUpdateSubscription(e) {
+    e.preventDefault()
+    try {
+      await apiFetch(
+        '/ops/subscription',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            plan_tier: planTier,
+            billing_status: billingStatus,
+            monthly_call_quota: Number(monthlyQuota) || 500,
+          }),
+        },
+        token
+      )
+      notify('Updated hospital subscription plan')
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Subscription update error: ${err.message}`)
+    }
+  }
+
+  async function handleCreateBackup() {
+    try {
+      const res = await apiFetch('/ops/backups', { method: 'POST' }, token)
+      notify(`Created verified backup ${res.backup?.id} (${res.backup?.size_bytes || 0} bytes)`)
+      await loadDashboardData()
+    } catch (err) {
+      notify(`Backup error: ${err.message}`)
+    }
+  }
+
+  async function handleRestoreBackup(bkpId) {
+    try {
+      const res = await apiFetch(`/ops/backups/${bkpId}/restore`, { method: 'POST' }, token)
+      notify(`Restored database from ${bkpId} (verified SHA-256)`)
+      await loadDashboardData()
+      return res
+    } catch (err) {
+      notify(`Restore error: ${err.message}`)
     }
   }
 
@@ -1316,9 +1796,14 @@ export default function App() {
           </div>
           <div className="topbar-title">
             <h1>Triage Central Dispatch</h1>
-            <span>Phase 7 Console &bull; Real-Time Exotel + Sarvam + 7-Layer Triage</span>
+            <span>
+              Phase 11 Console &bull; {hospitalInfo?.name || user?.hospital_id || 'Default Hospital'} &bull; Tenant Isolated
+            </span>
           </div>
           <div className="status-pills">
+            <span className="pill ok">
+              <Building2 size={12} /> {user?.hospital_id || 'HOSP-DEFAULT'}
+            </span>
             <span className={`pill ${health?.sarvam_configured ? 'ok' : ''}`}>
               Sarvam STT {health?.sarvam_configured ? 'Ready' : 'Sim/Fallback'}
             </span>
@@ -1369,6 +1854,13 @@ export default function App() {
           </button>
           <button type="button" className="btn btn-ghost btn-xs" onClick={loadDashboardData}>
             <RefreshCw size={14} /> Refresh
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            onClick={() => setHospitalModalOpen(true)}
+          >
+            <Building2 size={14} /> Hospital &amp; Fleet Hub ({user?.hospital_id || 'HOSP-DEFAULT'})
           </button>
           <span className="pill">
             <UserCheck size={13} /> {user.display_name} ({user.role})
@@ -2149,7 +2641,7 @@ export default function App() {
                     onChange={(e) => setLocLon(e.target.value)}
                     placeholder="Lon (73.85)"
                   />
-                  <button type="submit" className="btn btn-ghost btn-xs">
+                  <button type="submit" className="btn btn-ghost btn-xs" disabled={!canCrewAct}>
                     <MapPin size={13} /> Save Location
                   </button>
                 </form>
@@ -2310,32 +2802,86 @@ export default function App() {
           </div>
 
           <TriageMap
+            hospital={hospitalInfo}
             incidents={queue}
             ambulances={ambulances}
             selectedIncident={selectedIncident}
             onSelectIncident={(id) => setSelectedId(id)}
-            pickMode={pickOnMap}
+            pickMode={pickOnMap || Boolean(mapPickTarget)}
             onPickCoordinate={({ lat, lon }) => {
-              setLocLat(String(lat))
-              setLocLon(String(lon))
-              setPickOnMap(false)
-              notify(`Pinned coordinates (${lat}, ${lon}) — click Save Location to persist`)
+              if (mapPickTarget === 'hospital') {
+                setHospLatInput(String(lat))
+                setHospLonInput(String(lon))
+                setMapPickTarget('')
+                setHospitalModalOpen(true)
+                setHospTab('details')
+                notify(`Pinned hospital location (${lat}, ${lon}) — click Save Setup to persist`)
+              } else if (mapPickTarget === 'new_ambulance') {
+                setNewAmbLat(String(lat))
+                setNewAmbLon(String(lon))
+                setMapPickTarget('')
+                setHospitalModalOpen(true)
+                setHospTab('ambulances')
+                notify(`Pinned new ambulance base (${lat}, ${lon})`)
+              } else if (mapPickTarget && mapPickTarget.startsWith('amb:')) {
+                const targetAmbId = mapPickTarget.slice(4)
+                setMapPickTarget('')
+                handleUpdateAmbulanceGps(targetAmbId, lat, lon)
+              } else {
+                setLocLat(String(lat))
+                setLocLon(String(lon))
+                setPickOnMap(false)
+                notify(`Pinned coordinates (${lat}, ${lon}) — click Save Location to persist`)
+              }
             }}
           />
 
           <div className="fleet-list">
             {ambulances.map((amb) => (
-              <div key={amb.id} className="fleet-row">
-                <div>
+              <div key={amb.id} className="fleet-row" style={{ flexWrap: 'wrap', gap: '0.4rem' }}>
+                <div style={{ minWidth: 0 }}>
                   <strong>{amb.id}</strong>{' '}
                   <span className="pill">{amb.vehicle_type}</span>{' '}
+                  {amb.registration_number && <span className="pill ok">{amb.registration_number}</span>}{' '}
                   <span className="muted">{amb.unit_name}</span>
+                  {(amb.driver_name || amb.driver_phone) && (
+                    <div className="muted" style={{ fontSize: '0.73rem', marginTop: '0.15rem' }}>
+                      Driver: <strong>{amb.driver_name || 'Crew'}</strong> {amb.driver_phone ? `(${amb.driver_phone})` : ''} &bull;{' '}
+                      <span className="mono">
+                        {Number(amb.lat).toFixed(4)}, {Number(amb.lon).toFixed(4)}
+                      </span>
+                    </div>
+                  )}
                 </div>
-                <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: '0.3rem', alignItems: 'center', flexWrap: 'wrap' }}>
                   <span className={`pill ${amb.availability ? 'ok' : 'high'}`}>
                     {amb.availability ? 'available' : `busy (${amb.assigned_incident_id || 'dispatched'})`}
                   </span>
-                  {!amb.availability && canModify && (
+                  {canModify && amb.driver_phone && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      onClick={() => handleCallAmbulanceDriver(amb)}
+                      title={`Call ${amb.driver_name || 'Driver'} (${amb.driver_phone})`}
+                    >
+                      <PhoneCall size={12} /> Call Driver
+                    </button>
+                  )}
+                  {canCrewAct && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      onClick={() => {
+                        setMapPickTarget(`amb:${amb.id}`)
+                        notify(`Click anywhere on the map to move live GPS of ${amb.id}`)
+                      }}
+                    >
+                      <Crosshair size={12} /> Move GPS
+                    </button>
+                  )}
+                  {!amb.availability &&
+                    canCrewAct &&
+                    (user?.role !== 'AmbulanceCrew' || !user?.assigned_ambulance_id || user.assigned_ambulance_id === amb.id) && (
                     <button
                       type="button"
                       className="btn btn-xs btn-ok"
@@ -2589,7 +3135,7 @@ export default function App() {
         <p className="muted" style={{ fontSize: '0.8rem', marginTop: 0 }}>
           Safety Rule 5: Priority status only breaks ties when medical urgency scores are equal.
         </p>
-        <form onSubmit={handleAddVipPatient} style={{ marginBottom: '1rem' }}>
+        <form onSubmit={handleAddVipPatient} style={{ marginBottom: '0.85rem' }}>
           <div className="inline-form-row">
             <input
               className="input"
@@ -2612,6 +3158,35 @@ export default function App() {
             </button>
           </div>
         </form>
+        {canModify && (
+          <form onSubmit={handleImportPatientsCsv} className="subcard" style={{ marginBottom: '0.85rem' }}>
+            <div style={{ fontSize: '0.78rem', fontWeight: 700, marginBottom: '0.35rem' }}>
+              Bulk CSV Import (phone_number, name, priority_flag)
+            </div>
+            <textarea
+              className="textarea mono"
+              rows={3}
+              value={csvPatientsText}
+              onChange={(e) => setCsvPatientsText(e.target.value)}
+            />
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.4rem', gap: '0.5rem' }}>
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  if (!file) return
+                  const reader = new FileReader()
+                  reader.onload = () => setCsvPatientsText(String(reader.result || ''))
+                  reader.readAsText(file)
+                }}
+              />
+              <button type="submit" className="btn btn-ok btn-xs">
+                Import Registered CSV
+              </button>
+            </div>
+          </form>
+        )}
         <table className="audit-table">
           <thead>
             <tr>
@@ -2816,6 +3391,914 @@ export default function App() {
             </div>
           )
         })()}
+      </DialogModal>
+
+      {/* Dialog: Phase 11 Hospital Tenant Settings, RBAC Staff & Rules Approval */}
+      <DialogModal
+        open={hospitalModalOpen}
+        onClose={() => setHospitalModalOpen(false)}
+        title={`Hospital Details, Fleet, Employees & Database — ${hospitalInfo?.name || user?.hospital_id || 'HOSP-DEFAULT'}`}
+        labelledBy="hosp-modal-title"
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+            <button type="button" className="btn btn-ghost btn-xs" onClick={loadDashboardData}>
+              <RefreshCw size={12} /> Sync Database
+            </button>
+            <button type="button" className="btn btn-ghost btn-xs" onClick={() => setHospitalModalOpen(false)}>
+              Close
+            </button>
+          </div>
+        }
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem', maxHeight: '72vh', overflowY: 'auto' }}>
+          <div className="subcard">
+            <div style={{ fontSize: '0.82rem', display: 'flex', flexWrap: 'wrap', gap: '0.45rem', alignItems: 'center' }}>
+              <span className="pill ok">ID: {hospitalInfo?.hospital_id || user?.hospital_id}</span>
+              <span className="pill">City: {hospitalInfo?.city || 'Pune'}</span>
+              {hospitalInfo?.address && <span className="pill">Address: {hospitalInfo.address}</span>}
+              {hospitalInfo?.lat != null && hospitalInfo?.lon != null && (
+                <span className="pill mono">
+                  GPS: {Number(hospitalInfo.lat).toFixed(4)}, {Number(hospitalInfo.lon).toFixed(4)}
+                </span>
+              )}
+              <span className="pill">Your Role: {user?.role}</span>
+              {user?.assigned_ambulance_id && <span className="pill">Unit: {user.assigned_ambulance_id}</span>}
+              <span className="pill">
+                Helplines: {(hospitalInfo?.phone_numbers || []).join(', ') || 'Default System Number'}
+              </span>
+            </div>
+            {hospitalApprovals.length > 0 && (
+              <div style={{ marginTop: '0.45rem', fontSize: '0.78rem' }} className="muted">
+                Latest Rules Sign-Off: <strong>{hospitalApprovals[0].approved_by}</strong> &bull; Follow-up:{' '}
+                {hospitalApprovals[0].followup_interval_seconds}s ({hospitalApprovals[0].rules_version})
+              </div>
+            )}
+          </div>
+
+          {/* 5-Tab Hospital Hub Navigation */}
+          <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+            {[
+              { id: 'details', label: 'Hospital Details & Location' },
+              { id: 'ambulances', label: `Ambulances & Tracking (${ambulances.length})` },
+              { id: 'employees', label: `Employees & Forwarding (${hospitalEmployees.length})` },
+              { id: 'database', label: 'Database Explorer' },
+              { id: 'ops', label: 'Integrations & Admin' },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`btn btn-xs ${hospTab === t.id ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setHospTab(t.id)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {hospTab === 'details' && (
+            canAdmin ? (
+              <form className="subcard" onSubmit={handleUpdateHospitalSettings}>
+                <h4 style={{ margin: '0 0 0.45rem' }}>Hospital Profile, Physical Location &amp; Telephony Setup</h4>
+                <div className="inline-form-row" style={{ marginBottom: '0.45rem' }}>
+                  <input
+                    className="input"
+                    value={hospNameInput}
+                    onChange={(e) => setHospNameInput(e.target.value)}
+                    placeholder="Hospital Name"
+                  />
+                  <input
+                    className="input"
+                    value={hospCityInput}
+                    onChange={(e) => setHospCityInput(e.target.value)}
+                    placeholder="City"
+                  />
+                  <select className="select" value={hospPhoneMode} onChange={(e) => setHospPhoneMode(e.target.value)}>
+                    <option value="call_forwarding">Option A: Call Forwarding (Keep Hospital Number)</option>
+                    <option value="sip_pbx">Option B: Existing PBX / Call Centre (Exotel StreamKit SIP)</option>
+                    <option value="exotel_number">Option C: New Exotel Number</option>
+                  </select>
+                </div>
+                <div className="inline-form-row" style={{ marginBottom: '0.45rem' }}>
+                  <input
+                    className="input"
+                    style={{ flex: '2 1 210px' }}
+                    value={hospAddressInput}
+                    onChange={(e) => setHospAddressInput(e.target.value)}
+                    placeholder="Full Hospital Street Address (e.g. 120 FC Road, Shivajinagar, Pune)"
+                  />
+                  <input
+                    className="input mono"
+                    value={hospLatInput}
+                    onChange={(e) => setHospLatInput(e.target.value)}
+                    placeholder="Hospital Lat (18.5204)"
+                  />
+                  <input
+                    className="input mono"
+                    value={hospLonInput}
+                    onChange={(e) => setHospLonInput(e.target.value)}
+                    placeholder="Hospital Lon (73.8567)"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => {
+                      setHospitalModalOpen(false)
+                      setMapPickTarget('hospital')
+                      notify('Click anywhere on the Dispatch Map to pin Hospital Location')
+                    }}
+                  >
+                    <Crosshair size={13} /> Pin Hospital on Map
+                  </button>
+                </div>
+                <div className="inline-form-row" style={{ marginBottom: '0.45rem' }}>
+                  <input
+                    className="input"
+                    value={hospPublicNumber}
+                    onChange={(e) => setHospPublicNumber(e.target.value)}
+                    placeholder="Hospital Public Helpline (e.g. +912066001111)"
+                  />
+                  <input
+                    className="input"
+                    value={hospVirtualNumber}
+                    onChange={(e) => setHospVirtualNumber(e.target.value)}
+                    placeholder="Exotel Virtual ExoPhone (e.g. 02048565903)"
+                  />
+                  {hospPhoneMode === 'sip_pbx' && (
+                    <input
+                      className="input"
+                      value={hospSipUri}
+                      onChange={(e) => setHospSipUri(e.target.value)}
+                      placeholder="StreamKit SIP PBX URI (sip:triage@pbx.hosp.org)"
+                    />
+                  )}
+                </div>
+                <div className="inline-form-row">
+                  <input
+                    className="input"
+                    value={hospPhonesInput}
+                    onChange={(e) => setHospPhonesInput(e.target.value)}
+                    placeholder="All dialled numbers (comma-separated)"
+                  />
+                  <input
+                    className="input"
+                    value={hospFallbackNums}
+                    onChange={(e) => setHospFallbackNums(e.target.value)}
+                    placeholder="Desk / Failover Staff Phones (+919...)"
+                  />
+                  <input
+                    className="input"
+                    type="password"
+                    value={hospSarvamKey}
+                    onChange={(e) => setHospSarvamKey(e.target.value)}
+                    placeholder="New Sarvam API key (optional)"
+                  />
+                  <button type="submit" className="btn btn-primary btn-xs">
+                    Save Setup &amp; Hospital Location
+                  </button>
+                </div>
+                {onboardingStatus?.telephony_endpoints && (
+                  <div className="muted" style={{ fontSize: '0.74rem', marginTop: '0.45rem', lineHeight: 1.45 }}>
+                    <div>
+                      <strong>Stream WS:</strong> <span className="mono">{onboardingStatus.telephony_endpoints.exotel_stream_ws}</span>
+                    </div>
+                    <div>
+                      <strong>Desk Transfer:</strong> <span className="mono">{onboardingStatus.telephony_endpoints.exotel_connect_agent}</span>{' '}
+                      &bull; <strong>Forwarding/SIP Failover:</strong>{' '}
+                      <span className="mono">{onboardingStatus.telephony_endpoints.exotel_failover_connect}</span>
+                    </div>
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', marginTop: '0.55rem', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-ok btn-xs" onClick={handleRunOnboardingTestCall}>
+                    <PhoneCall size={13} /> Run Onboarding Test Call
+                  </button>
+                  {onboardingTestResult && (
+                    <span className={`pill ${onboardingTestResult.routing_matched && onboardingTestResult.caller_number_preserved ? 'ok' : 'critical'}`}>
+                      Test: {onboardingTestResult.routed_hospital_id} &bull; Caller ID {onboardingTestResult.preserved_caller_number} &bull; Failover {(onboardingTestResult.failover_staff_numbers || []).join(',')}
+                    </span>
+                  )}
+                </div>
+              </form>
+            ) : (
+              <div className="subcard">
+                <h4 style={{ margin: '0 0 0.45rem' }}>Hospital Details &amp; Location</h4>
+                <div style={{ fontSize: '0.82rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.45rem' }}>
+                  <div><strong>Name:</strong> {hospitalInfo?.name}</div>
+                  <div><strong>City:</strong> {hospitalInfo?.city || '—'}</div>
+                  <div><strong>Address:</strong> {hospitalInfo?.address || 'Not set yet'}</div>
+                  <div><strong>Coordinates:</strong> {hospitalInfo?.lat != null ? `${hospitalInfo.lat}, ${hospitalInfo.lon}` : 'Not pinned'}</div>
+                  <div><strong>Public Helpline:</strong> {hospitalInfo?.public_helpline_number || '—'}</div>
+                  <div><strong>Exotel ExoPhone:</strong> {hospitalInfo?.exotel_virtual_number || '—'}</div>
+                </div>
+              </div>
+            )
+          )}
+
+          {hospTab === 'ambulances' && (
+            <>
+              {canModify && (
+                <form className="subcard" onSubmit={handleAddHospitalAmbulance}>
+                  <h4 style={{ margin: '0 0 0.45rem' }}>Register New Ambulance &amp; Driver on Map</h4>
+                  <div className="inline-form-row" style={{ marginBottom: '0.45rem' }}>
+                    <input
+                      className="input"
+                      value={newAmbId}
+                      onChange={(e) => setNewAmbId(e.target.value)}
+                      placeholder="Unit ID (e.g. AMB-CITY-06)"
+                      required
+                    />
+                    <input
+                      className="input"
+                      value={newAmbName}
+                      onChange={(e) => setNewAmbName(e.target.value)}
+                      placeholder="Unit Name / Base Station"
+                    />
+                    <select className="select" value={newAmbType} onChange={(e) => setNewAmbType(e.target.value)}>
+                      <option value="ALS">ALS (Advanced Life Support)</option>
+                      <option value="BLS">BLS (Basic Life Support)</option>
+                      <option value="Cardiac ALS">Cardiac ALS</option>
+                      <option value="Neonatal">Neonatal ICU</option>
+                      <option value="First Responder">First Responder Bike</option>
+                    </select>
+                    <input
+                      className="input mono"
+                      value={newAmbRegNumber}
+                      onChange={(e) => setNewAmbRegNumber(e.target.value)}
+                      placeholder="Reg. No (e.g. MH-12-AB-1080)"
+                    />
+                  </div>
+                  <div className="inline-form-row">
+                    <input
+                      className="input"
+                      value={newAmbDriverName}
+                      onChange={(e) => setNewAmbDriverName(e.target.value)}
+                      placeholder="Driver / Paramedic Name"
+                    />
+                    <input
+                      className="input mono"
+                      value={newAmbDriverPhone}
+                      onChange={(e) => setNewAmbDriverPhone(e.target.value)}
+                      placeholder="Driver Phone (+9198...)"
+                    />
+                    <input
+                      className="input mono"
+                      value={newAmbLat}
+                      onChange={(e) => setNewAmbLat(e.target.value)}
+                      placeholder="Lat"
+                    />
+                    <input
+                      className="input mono"
+                      value={newAmbLon}
+                      onChange={(e) => setNewAmbLon(e.target.value)}
+                      placeholder="Lon"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      onClick={() => {
+                        setHospitalModalOpen(false)
+                        setMapPickTarget('new_ambulance')
+                        notify('Click on the Dispatch Map to set Ambulance Base GPS')
+                      }}
+                    >
+                      <Crosshair size={13} /> Pin Base
+                    </button>
+                    <button type="submit" className="btn btn-ok btn-xs">
+                      <Plus size={13} /> Register Ambulance
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="subcard">
+                <h4 style={{ margin: '0 0 0.5rem' }}>
+                  Registered Fleet, Live GPS Tracking &amp; Monitor-to-Driver Call ({ambulances.length})
+                </h4>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                  {ambulances.map((a) => (
+                    <div
+                      key={a.id}
+                      style={{
+                        border: '1px solid rgba(51,65,85,0.65)',
+                        borderRadius: '8px',
+                        padding: '0.5rem 0.65rem',
+                        background: 'rgba(15,23,42,0.45)',
+                        fontSize: '0.78rem',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <div>
+                          <strong className="mono">{a.id}</strong> ({a.vehicle_type}) &bull; {a.unit_name}
+                          {a.registration_number && <span className="pill" style={{ marginLeft: '0.35rem' }}>Reg: {a.registration_number}</span>}
+                          <span className={`pill ${a.available ? 'ok' : 'medium'}`} style={{ marginLeft: '0.35rem' }}>
+                            {a.available ? 'AVAILABLE' : `BUSY (${a.current_incident_id || 'Assigned'})`}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap' }}>
+                          {canModify && a.driver_phone && (
+                            <button type="button" className="btn btn-primary btn-xs" onClick={() => handleCallAmbulanceDriver(a)}>
+                              <PhoneCall size={12} /> Call Driver
+                            </button>
+                          )}
+                          {canCrewAct && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => {
+                                setGpsEditAmbId(gpsEditAmbId === a.id ? '' : a.id)
+                                setGpsEditLat(String(a.lat ?? ''))
+                                setGpsEditLon(String(a.lon ?? ''))
+                              }}
+                            >
+                              <MapPin size={12} /> {gpsEditAmbId === a.id ? 'Cancel GPS' : 'Update Live GPS'}
+                            </button>
+                          )}
+                          {canCrewAct && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => {
+                                setHospitalModalOpen(false)
+                                setMapPickTarget(`amb:${a.id}`)
+                                notify(`Click anywhere on the Dispatch Map to move ${a.id}`)
+                              }}
+                            >
+                              <Crosshair size={12} /> Move on Map
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="muted" style={{ marginTop: '0.3rem', display: 'flex', flexWrap: 'wrap', gap: '0.6rem', fontSize: '0.74rem' }}>
+                        <span>Driver: <strong>{a.driver_name || 'Unassigned'}</strong> ({a.driver_phone || 'No phone'})</span>
+                        <span className="mono">Live GPS: {Number(a.lat).toFixed(4)}, {Number(a.lon).toFixed(4)}</span>
+                        {a.tracking_token && (
+                          <a
+                            href={`/track-ambulance/${a.tracking_token}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: '#93c5fd' }}
+                          >
+                            Crew Live GPS Tracker Link
+                          </a>
+                        )}
+                      </div>
+                      {gpsEditAmbId === a.id && (
+                        <div className="inline-form-row" style={{ marginTop: '0.45rem' }}>
+                          <input
+                            className="input mono"
+                            value={gpsEditLat}
+                            onChange={(e) => setGpsEditLat(e.target.value)}
+                            placeholder="New Lat"
+                          />
+                          <input
+                            className="input mono"
+                            value={gpsEditLon}
+                            onChange={(e) => setGpsEditLon(e.target.value)}
+                            placeholder="New Lon"
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-ok btn-xs"
+                            onClick={() => handleUpdateAmbulanceGps(a.id, gpsEditLat, gpsEditLon)}
+                          >
+                            Save Live GPS
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {hospTab === 'employees' && (
+            <>
+              <form className="subcard" onSubmit={handleAddDirectoryEmployee}>
+                <h4 style={{ margin: '0 0 0.45rem' }}>
+                  Add Call-Forwarding Employee ({hospitalEmployees.length})
+                </h4>
+                <p className="muted" style={{ margin: '0 0 0.45rem', fontSize: '0.76rem' }}>
+                  Active employees added here appear in the live Call Transfer dropdown so incoming calls can be forwarded immediately.
+                </p>
+                <div className="inline-form-row" style={{ marginBottom: '0.5rem' }}>
+                  <input
+                    className="input"
+                    value={newEmpName}
+                    onChange={(e) => setNewEmpName(e.target.value)}
+                    placeholder="Employee Full Name (e.g. Dr. Priya Kulkarni)"
+                    required
+                  />
+                  <input
+                    className="input mono"
+                    value={newEmpPhone}
+                    onChange={(e) => setNewEmpPhone(e.target.value)}
+                    placeholder="Phone (+9198...)"
+                    required
+                  />
+                  <input
+                    className="input"
+                    value={newEmpRole}
+                    onChange={(e) => setNewEmpRole(e.target.value)}
+                    placeholder="Role (e.g. Duty Doctor)"
+                  />
+                  <input
+                    className="input"
+                    value={newEmpDept}
+                    onChange={(e) => setNewEmpDept(e.target.value)}
+                    placeholder="Department (Emergency)"
+                  />
+                  <button type="submit" className="btn btn-ok btn-xs" disabled={!canModify}>
+                    <Plus size={13} /> Add Employee
+                  </button>
+                </div>
+                {hospitalEmployees.length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                    {hospitalEmployees.map((emp) => (
+                      <div
+                        key={emp.id}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '0.45rem',
+                          fontSize: '0.78rem',
+                          padding: '0.38rem 0.55rem',
+                          borderRadius: '6px',
+                          background: 'rgba(15,23,42,0.45)',
+                          border: '1px solid rgba(51,65,85,0.6)',
+                        }}
+                      >
+                        <div>
+                          <strong>{emp.name}</strong> &bull; <span className="mono">{emp.phone_number}</span>{' '}
+                          <span className="muted">({emp.role_title} / {emp.department})</span>{' '}
+                          <span className={`pill ${emp.active ? 'ok' : 'medium'}`}>
+                            {emp.active ? 'ACTIVE' : 'OFFLINE'}
+                          </span>
+                        </div>
+                        {canModify && (
+                          <div style={{ display: 'flex', gap: '0.3rem' }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => handleToggleDirectoryEmployee(emp)}
+                            >
+                              {emp.active ? 'Set Offline' : 'Set Active'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-xs"
+                              onClick={() => handleDeleteDirectoryEmployee(emp.id)}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="muted" style={{ margin: 0, fontSize: '0.76rem' }}>
+                    No directory employees saved yet for this hospital. Add one above to forward calls to them.
+                  </p>
+                )}
+              </form>
+
+              {canAdmin && (
+                <form className="subcard" onSubmit={handleAddHospitalStaff}>
+                  <h4 style={{ margin: '0 0 0.45rem' }}>Hospital Console Login Accounts ({hospitalStaff.length})</h4>
+                  <div className="inline-form-row" style={{ marginBottom: '0.45rem' }}>
+                    <input
+                      className="input"
+                      value={newStaffUser}
+                      onChange={(e) => setNewStaffUser(e.target.value)}
+                      placeholder="Username"
+                      required
+                    />
+                    <input
+                      className="input"
+                      type="password"
+                      value={newStaffPass}
+                      onChange={(e) => setNewStaffPass(e.target.value)}
+                      placeholder="Password"
+                      required
+                    />
+                    <input
+                      className="input"
+                      value={newStaffName}
+                      onChange={(e) => setNewStaffName(e.target.value)}
+                      placeholder="Display Name"
+                    />
+                    <select className="select" value={newStaffRole} onChange={(e) => setNewStaffRole(e.target.value)}>
+                      <option value="Admin">Admin</option>
+                      <option value="Dispatcher">Dispatcher</option>
+                      <option value="AmbulanceCrew">AmbulanceCrew</option>
+                      <option value="ReadOnly">ReadOnly</option>
+                    </select>
+                    {newStaffRole === 'AmbulanceCrew' && (
+                      <input
+                        className="input"
+                        value={newStaffAmbId}
+                        onChange={(e) => setNewStaffAmbId(e.target.value)}
+                        placeholder="Assigned Unit ID"
+                      />
+                    )}
+                    <button type="submit" className="btn btn-primary btn-xs">
+                      Add Login User
+                    </button>
+                  </div>
+                  {hospitalStaff.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                      {hospitalStaff.map((s) => (
+                        <span key={s.id} className="pill">
+                          {s.username} ({s.role}{s.assigned_ambulance_id ? `:${s.assigned_ambulance_id}` : ''})
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </form>
+              )}
+            </>
+          )}
+
+          {hospTab === 'database' && (
+            <div className="subcard">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.55rem', flexWrap: 'wrap', gap: '0.4rem' }}>
+                <h4 style={{ margin: 0 }}>Live Hospital Database Explorer</h4>
+                <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={() => handleDownloadIntegrationCsv('ambulances')}>
+                    <Download size={12} /> Ambulances CSV
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={() => handleDownloadIntegrationCsv('patients')}>
+                    <Download size={12} /> Patients CSV
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={() => handleDownloadIntegrationCsv('incidents')}>
+                    <Download size={12} /> Incidents CSV
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', marginBottom: '0.65rem' }}>
+                <span className="pill ok">Ambulances: {dbOverview?.counts?.ambulances ?? ambulances.length}</span>
+                <span className="pill ok">Employees: {dbOverview?.counts?.employees ?? hospitalEmployees.length}</span>
+                <span className="pill">Staff Logins: {dbOverview?.counts?.staff_users ?? hospitalStaff.length}</span>
+                <span className="pill">Patients: {dbOverview?.counts?.patients ?? patients.length}</span>
+                <span className="pill">Incidents: {dbOverview?.counts?.incidents ?? queue.length}</span>
+                <span className="pill">Audit Logs: {dbOverview?.counts?.audit_logs ?? auditLogs.length}</span>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', fontSize: '0.76rem' }}>
+                <div>
+                  <strong>1. Table: ambulances</strong>
+                  <div style={{ overflowX: 'auto', marginTop: '0.25rem' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                      <thead>
+                        <tr style={{ textAlign: 'left', borderBottom: '1px solid rgba(148,163,184,0.3)' }}>
+                          <th style={{ padding: '4px' }}>ID</th>
+                          <th style={{ padding: '4px' }}>Unit / Type</th>
+                          <th style={{ padding: '4px' }}>Reg. No.</th>
+                          <th style={{ padding: '4px' }}>Driver &amp; Phone</th>
+                          <th style={{ padding: '4px' }}>Live GPS</th>
+                          <th style={{ padding: '4px' }}>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(dbOverview?.tables?.ambulances || ambulances).map((a) => (
+                          <tr key={a.id} style={{ borderBottom: '1px solid rgba(51,65,85,0.4)' }}>
+                            <td style={{ padding: '4px' }} className="mono">{a.id}</td>
+                            <td style={{ padding: '4px' }}>{a.unit_name} ({a.vehicle_type})</td>
+                            <td style={{ padding: '4px' }} className="mono">{a.registration_number || '—'}</td>
+                            <td style={{ padding: '4px' }}>{a.driver_name || '—'} ({a.driver_phone || '—'})</td>
+                            <td style={{ padding: '4px' }} className="mono">{Number(a.lat).toFixed(4)}, {Number(a.lon).toFixed(4)}</td>
+                            <td style={{ padding: '4px' }}>{a.available ? 'Available' : `Busy (${a.current_incident_id || ''})`}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <strong>2. Table: hospital_employees (Call Forwarding Directory)</strong>
+                  <div style={{ overflowX: 'auto', marginTop: '0.25rem' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                      <thead>
+                        <tr style={{ textAlign: 'left', borderBottom: '1px solid rgba(148,163,184,0.3)' }}>
+                          <th style={{ padding: '4px' }}>ID</th>
+                          <th style={{ padding: '4px' }}>Name</th>
+                          <th style={{ padding: '4px' }}>Phone</th>
+                          <th style={{ padding: '4px' }}>Role</th>
+                          <th style={{ padding: '4px' }}>Department</th>
+                          <th style={{ padding: '4px' }}>Active</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(dbOverview?.tables?.employees || hospitalEmployees).map((e) => (
+                          <tr key={e.id} style={{ borderBottom: '1px solid rgba(51,65,85,0.4)' }}>
+                            <td style={{ padding: '4px' }} className="mono">{e.id}</td>
+                            <td style={{ padding: '4px' }}>{e.name}</td>
+                            <td style={{ padding: '4px' }} className="mono">{e.phone_number}</td>
+                            <td style={{ padding: '4px' }}>{e.role_title}</td>
+                            <td style={{ padding: '4px' }}>{e.department}</td>
+                            <td style={{ padding: '4px' }}>{e.active ? 'YES' : 'NO'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <strong>3. Table: emergency_incidents (Latest 10)</strong>
+                  <div style={{ overflowX: 'auto', marginTop: '0.25rem' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                      <thead>
+                        <tr style={{ textAlign: 'left', borderBottom: '1px solid rgba(148,163,184,0.3)' }}>
+                          <th style={{ padding: '4px' }}>Incident ID</th>
+                          <th style={{ padding: '4px' }}>Caller</th>
+                          <th style={{ padding: '4px' }}>Score / Level</th>
+                          <th style={{ padding: '4px' }}>Status</th>
+                          <th style={{ padding: '4px' }}>Ambulance</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(dbOverview?.tables?.incidents || queue).slice(0, 10).map((inc) => (
+                          <tr key={inc.id} style={{ borderBottom: '1px solid rgba(51,65,85,0.4)' }}>
+                            <td style={{ padding: '4px' }} className="mono">{inc.id}</td>
+                            <td style={{ padding: '4px' }} className="mono">{inc.phone_number}</td>
+                            <td style={{ padding: '4px' }}>{inc.urgency_score} ({inc.urgency_level})</td>
+                            <td style={{ padding: '4px' }}>{inc.status}</td>
+                            <td style={{ padding: '4px' }} className="mono">{inc.assigned_ambulance_id || '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <strong>4. Table: vip_patients &amp; Staff Users</strong>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', marginTop: '0.25rem' }}>
+                    {(dbOverview?.tables?.patients || patients).map((p) => (
+                      <span key={p.phone_number} className="pill">
+                        {p.name || p.phone_number} ({p.phone_number}){p.priority_flag ? ' [VIP]' : ''}
+                      </span>
+                    ))}
+                    {(dbOverview?.tables?.staff_users || hospitalStaff).map((s) => (
+                      <span key={s.id} className="pill ok">
+                        Login: {s.username} ({s.role})
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {hospTab === 'ops' && (
+            canAdmin ? (
+              <>
+                <form className="subcard" onSubmit={handleImportPatientsCsv}>
+                  <h4 style={{ margin: '0 0 0.45rem' }}>CSV Import — Registered Patients ({patients.length})</h4>
+                  <textarea
+                    className="textarea mono"
+                    rows={2}
+                    value={csvPatientsText}
+                    onChange={(e) => setCsvPatientsText(e.target.value)}
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.4rem', gap: '0.5rem' }}>
+                    <input
+                      type="file"
+                      accept=".csv,text/csv"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0]
+                        if (!file) return
+                        const reader = new FileReader()
+                        reader.onload = () => setCsvPatientsText(String(reader.result || ''))
+                        reader.readAsText(file)
+                      }}
+                    />
+                    <button type="submit" className="btn btn-primary btn-xs">
+                      Import Patients CSV
+                    </button>
+                  </div>
+                </form>
+
+                <div className="subcard">
+                  <h4 style={{ margin: '0 0 0.45rem' }}>
+                    Hospital Software Integration (REST API, Signed Webhooks &amp; CSV Sync)
+                  </h4>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.55rem' }}>
+                    <a href="/docs" target="_blank" rel="noreferrer" className="btn btn-ghost btn-xs">
+                      Open REST API Docs (/docs)
+                    </a>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => handleDownloadIntegrationCsv('patients')}>
+                      <Download size={12} /> Export Patients CSV
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => handleDownloadIntegrationCsv('ambulances')}>
+                      <Download size={12} /> Export Ambulances CSV
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => handleDownloadIntegrationCsv('incidents')}>
+                      <Download size={12} /> Export Incidents CSV
+                    </button>
+                  </div>
+                  <form onSubmit={handleAddWebhook} className="inline-form-row" style={{ marginBottom: '0.45rem' }}>
+                    <input
+                      className="input"
+                      value={whName}
+                      onChange={(e) => setWhName(e.target.value)}
+                      placeholder="HMS Name"
+                    />
+                    <input
+                      className="input"
+                      value={whUrl}
+                      onChange={(e) => setWhUrl(e.target.value)}
+                      placeholder="https://hms.hospital.org/webhooks/triage"
+                      required
+                    />
+                    <input
+                      className="input"
+                      type="password"
+                      value={whSecret}
+                      onChange={(e) => setWhSecret(e.target.value)}
+                      placeholder="HMAC signing secret (optional)"
+                    />
+                    <button type="submit" className="btn btn-primary btn-xs">
+                      Add Webhook
+                    </button>
+                    <button type="button" className="btn btn-ok btn-xs" onClick={handleTestWebhook}>
+                      Send Signed Test
+                    </button>
+                  </form>
+                  {webhooks.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', marginBottom: '0.4rem', fontSize: '0.76rem' }}>
+                      {webhooks.map((w) => (
+                        <div key={w.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
+                          <span>
+                            <strong>{w.name}</strong> &bull; <span className="mono">{w.target_url}</span>
+                          </span>
+                          <button type="button" className="btn btn-danger btn-xs" onClick={() => handleDeleteWebhook(w.id)}>
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {webhookDeliveries.length > 0 && (
+                    <div className="muted" style={{ fontSize: '0.73rem' }}>
+                      Recent Webhook Deliveries:{' '}
+                      {webhookDeliveries.slice(0, 4).map((d) => (
+                        <span key={d.id} className={`pill ${d.status === 'delivered' ? 'ok' : d.status === 'failed' ? 'critical' : 'medium'}`} style={{ marginRight: '0.3rem' }}>
+                          {d.event_type}: {d.status}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="subcard">
+                  <h4 style={{ margin: '0 0 0.45rem' }}>
+                    Plans, Per-Hospital Usage, Backups &amp; Operations
+                  </h4>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.55rem' }}>
+                    <a href="/product" target="_blank" rel="noreferrer" className="btn btn-ghost btn-xs">
+                      Open Product Website &amp; Demo Form (/product)
+                    </a>
+                    <a href="/status" target="_blank" rel="noreferrer" className="btn btn-ghost btn-xs">
+                      Open Public Status Page (/status)
+                    </a>
+                    <span className="pill ok">Emergency Calls Protected: {opsUsage?.emergency_calls_allowed !== false ? 'YES' : 'HANDOVER'}</span>
+                  </div>
+                  {opsUsage?.usage && (
+                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.55rem', fontSize: '0.78rem' }}>
+                      <span className="pill">Calls: {opsUsage.usage.calls_handled}</span>
+                      <span className="pill">Dispatched: {opsUsage.usage.dispatched_count}</span>
+                      <span className="pill">SMS: {opsUsage.usage.sms_messages_sent}</span>
+                      <span className="pill">AI Callbacks: {opsUsage.usage.ai_voice_callbacks}</span>
+                      <span className="pill">Webhooks: {opsUsage.usage.webhook_deliveries}</span>
+                      <span className="pill">Quota: {opsUsage.usage.quota_utilization_pct}%</span>
+                    </div>
+                  )}
+                  <form onSubmit={handleUpdateSubscription} className="inline-form-row" style={{ marginBottom: '0.5rem' }}>
+                    <select className="select" value={planTier} onChange={(e) => setPlanTier(e.target.value)}>
+                      <option value="starter">Starter Plan</option>
+                      <option value="growth">Growth Plan</option>
+                      <option value="enterprise">Enterprise Plan</option>
+                    </select>
+                    <select className="select" value={billingStatus} onChange={(e) => setBillingStatus(e.target.value)}>
+                      <option value="trial">Trial</option>
+                      <option value="active">Active</option>
+                      <option value="past_due">Past Due (Calls Still Protected)</option>
+                      <option value="grace_period">Grace Period</option>
+                    </select>
+                    <input
+                      className="input mono"
+                      type="number"
+                      value={monthlyQuota}
+                      onChange={(e) => setMonthlyQuota(e.target.value)}
+                      placeholder="Monthly Quota"
+                    />
+                    <button type="submit" className="btn btn-primary btn-xs">
+                      Update Plan
+                    </button>
+                  </form>
+                  <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap', marginBottom: '0.45rem' }}>
+                    <button type="button" className="btn btn-ok btn-xs" onClick={handleCreateBackup}>
+                      Create Verified Backup
+                    </button>
+                    <span className="muted" style={{ fontSize: '0.75rem' }}>
+                      Demo Leads: {demoRequestsList.length} &bull; Backups: {backupsList.length}
+                    </span>
+                  </div>
+                  {backupsList.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.75rem' }}>
+                      {backupsList.slice(0, 3).map((b) => (
+                        <div key={b.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
+                          <span>
+                            <strong>{b.id}</strong> ({b.status}) &bull; {b.size_bytes} B
+                          </span>
+                          <button type="button" className="btn btn-warn btn-xs" onClick={() => handleRestoreBackup(b.id)}>
+                            Restore Snapshot
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <form className="subcard" onSubmit={handleRecordRulesApproval}>
+                  <h4 style={{ margin: '0 0 0.45rem' }}>Hospital Rules Approval</h4>
+                  <div className="inline-form-row">
+                    <input
+                      className="input"
+                      value={ruleApproverName}
+                      onChange={(e) => setRuleApproverName(e.target.value)}
+                      placeholder="Clinician Name (e.g. Dr. Mehta)"
+                      required
+                    />
+                    <input
+                      className="input mono"
+                      type="number"
+                      value={ruleFollowupSec}
+                      onChange={(e) => setRuleFollowupSec(e.target.value)}
+                      placeholder="Follow-up (s)"
+                    />
+                    <button type="submit" className="btn btn-ok btn-xs">
+                      Approve Hospital Rules
+                    </button>
+                  </div>
+                </form>
+
+                <form className="subcard" onSubmit={handleOnboardNewHospital}>
+                  <h4 style={{ margin: '0 0 0.45rem' }}>Onboard Another Isolated Hospital</h4>
+                  <div className="inline-form-row">
+                    <input
+                      className="input"
+                      value={newHospName}
+                      onChange={(e) => setNewHospName(e.target.value)}
+                      placeholder="Hospital Name"
+                      required
+                    />
+                    <input
+                      className="input"
+                      value={newHospCity}
+                      onChange={(e) => setNewHospCity(e.target.value)}
+                      placeholder="City"
+                    />
+                    <input
+                      className="input"
+                      value={newHospPhone}
+                      onChange={(e) => setNewHospPhone(e.target.value)}
+                      placeholder="Inbound Number"
+                    />
+                    <input
+                      className="input"
+                      value={newHospAdminUser}
+                      onChange={(e) => setNewHospAdminUser(e.target.value)}
+                      placeholder="Admin Username"
+                      required
+                    />
+                    <input
+                      className="input"
+                      type="password"
+                      value={newHospAdminPass}
+                      onChange={(e) => setNewHospAdminPass(e.target.value)}
+                      placeholder="Admin Password"
+                      required
+                    />
+                    <button type="submit" className="btn btn-warn btn-xs">
+                      Create Hospital
+                    </button>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <p className="muted" style={{ margin: 0, fontSize: '0.84rem' }}>
+                Hospital webhooks, CSV import, plans, backups, and rules approval require an <strong>Admin</strong> role.
+              </p>
+            )
+          )}
+        </div>
       </DialogModal>
 
       {toast && (
