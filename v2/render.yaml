@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: triage-central-112
+    runtime: docker
+    rootDir: v2
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: call-recordings
+      - key: STORAGE_DELETE_LOCAL_AFTER_UPLOAD
+        value: "true"
+      - key: ENFORCE_ACCESS_CONTROL
+        value: "true"
+      - key: EXOTEL_ENABLE_GREETING
+        value: "false"
+      - key: AUTH_SECRET
+        generateValue: true

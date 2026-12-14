@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+captured_audio/
+sample_audio/
+*.db
+.venv/
+frontend/node_modules/
+frontend/dist/
