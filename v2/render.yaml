@@ -2,22 +2,47 @@ services:
   - type: web
     name: triage-central-112
     runtime: docker
+    plan: free
     rootDir: v2
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
       - key: SARVAM_API_KEY
         sync: false
+      - key: SARVAM_STT_MODEL
+        value: "saaras:v3-realtime"
+      - key: SARVAM_STREAM_TYPE
+        value: "balanced"
+      - key: SARVAM_LANGUAGE_CODE
+        value: "auto"
+      - key: HUMAN_TRANSFER_MODE
+        value: "laptop"
+      - key: EXOTEL_SUBDOMAIN
+        value: "api.exotel.com"
+      - key: EXOTEL_ACCOUNT_SID
+        value: ""
+      - key: EXOTEL_API_KEY
+        value: ""
+      - key: EXOTEL_API_TOKEN
+        value: ""
+      - key: EXOTEL_CALLER_ID
+        value: ""
+      - key: EXOTEL_FLOW_ID
+        value: ""
+      - key: GEMINI_API_KEY
+        value: ""
+      - key: PUBLIC_BASE_URL
+        value: ""
       - key: DATABASE_URL
-        sync: false
+        value: ""
       - key: SUPABASE_URL
-        sync: false
+        value: ""
       - key: SUPABASE_SERVICE_KEY
-        sync: false
+        value: ""
       - key: SUPABASE_STORAGE_BUCKET
         value: call-recordings
       - key: STORAGE_DELETE_LOCAL_AFTER_UPLOAD
-        value: "true"
+        value: "false"
       - key: ENFORCE_ACCESS_CONTROL
         value: "true"
       - key: EXOTEL_ENABLE_GREETING

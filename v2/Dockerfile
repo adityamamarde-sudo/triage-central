@@ -13,9 +13,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
 COPY db/ ./db/
-COPY sample_audio/ ./sample_audio/
 COPY scripts/ ./scripts/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
+RUN mkdir -p sample_audio captured_audio
 
 ENV TRIAGE_HOST=0.0.0.0
 ENV TRIAGE_PORT=8000
