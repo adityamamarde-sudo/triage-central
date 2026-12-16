@@ -17,6 +17,14 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_clean(name: str, default: str = "") -> str:
+    """Read an env key/URL/token stripping accidental pasted spaces or surrounding quotes."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().strip('"').strip("'").strip()
+
+
 @dataclass(frozen=True)
 class Settings:
     """Application settings sourced exclusively from environment variables."""
@@ -140,18 +148,18 @@ def get_settings() -> Settings:
         host=os.getenv("TRIAGE_HOST", "0.0.0.0"),
         port=int(os.getenv("TRIAGE_PORT", "8000")),
         log_level=os.getenv("TRIAGE_LOG_LEVEL", "INFO"),
-        public_base_url=os.getenv("PUBLIC_BASE_URL", ""),
-        database_url=os.getenv("DATABASE_URL", ""),
+        public_base_url=_env_clean("PUBLIC_BASE_URL", ""),
+        database_url=_env_clean("DATABASE_URL", ""),
         sqlite_db_path=Path(os.getenv("SQLITE_DB_PATH", str(BASE_DIR / "triage_central.db"))),
-        supabase_url=os.getenv("SUPABASE_URL", ""),
-        supabase_service_key=os.getenv("SUPABASE_SERVICE_KEY", ""),
-        supabase_storage_bucket=os.getenv("SUPABASE_STORAGE_BUCKET", "call-recordings"),
+        supabase_url=_env_clean("SUPABASE_URL", ""),
+        supabase_service_key=_env_clean("SUPABASE_SERVICE_KEY", ""),
+        supabase_storage_bucket=_env_clean("SUPABASE_STORAGE_BUCKET", "call-recordings"),
         storage_delete_local_after_upload=_env_bool("STORAGE_DELETE_LOCAL_AFTER_UPLOAD", False),
         audio_output_dir=Path(
             os.getenv("TRIAGE_AUDIO_OUTPUT_DIR", str(BASE_DIR / "captured_audio"))
         ),
         default_sample_rate=int(os.getenv("TRIAGE_DEFAULT_SAMPLE_RATE", "8000")),
-        sarvam_api_key=os.getenv("SARVAM_API_KEY", ""),
+        sarvam_api_key=_env_clean("SARVAM_API_KEY", ""),
         sarvam_stt_ws_url=os.getenv(
             "SARVAM_STT_WS_URL", "wss://api.sarvam.ai/speech-to-text-realtime/ws"
         ),
@@ -172,13 +180,13 @@ def get_settings() -> Settings:
         sarvam_max_concurrent_streams=int(os.getenv("SARVAM_MAX_CONCURRENT_STREAMS", "10")),
         sarvam_max_reconnect_attempts=int(os.getenv("SARVAM_MAX_RECONNECT_ATTEMPTS", "2")),
         sarvam_reconnect_backoff_s=float(os.getenv("SARVAM_RECONNECT_BACKOFF_S", "0.25")),
-        exotel_account_sid=os.getenv("EXOTEL_ACCOUNT_SID", ""),
-        exotel_api_key=os.getenv("EXOTEL_API_KEY", ""),
-        exotel_api_token=os.getenv("EXOTEL_API_TOKEN", ""),
-        exotel_subdomain=os.getenv("EXOTEL_SUBDOMAIN", "api.in.exotel.com"),
-        exotel_caller_id=os.getenv("EXOTEL_CALLER_ID", ""),
-        exotel_sender_id=os.getenv("EXOTEL_SENDER_ID", ""),
-        exotel_flow_id=os.getenv("EXOTEL_FLOW_ID", ""),
+        exotel_account_sid=_env_clean("EXOTEL_ACCOUNT_SID", ""),
+        exotel_api_key=_env_clean("EXOTEL_API_KEY", ""),
+        exotel_api_token=_env_clean("EXOTEL_API_TOKEN", ""),
+        exotel_subdomain=_env_clean("EXOTEL_SUBDOMAIN", "api.in.exotel.com"),
+        exotel_caller_id=_env_clean("EXOTEL_CALLER_ID", ""),
+        exotel_sender_id=_env_clean("EXOTEL_SENDER_ID", ""),
+        exotel_flow_id=_env_clean("EXOTEL_FLOW_ID", ""),
         dlt_entity_id=os.getenv("DLT_ENTITY_ID", ""),
         dlt_template_dispatched_id=os.getenv("DLT_TEMPLATE_DISPATCHED_ID", ""),
         dlt_template_waiting_id=os.getenv("DLT_TEMPLATE_WAITING_ID", ""),
@@ -199,7 +207,7 @@ def get_settings() -> Settings:
         exotel_dtmf_transfer_digit=os.getenv("EXOTEL_DTMF_TRANSFER_DIGIT", "0"),
         human_transfer_mode=os.getenv("HUMAN_TRANSFER_MODE", "pstn"),
         voice_callback_max_retries=int(os.getenv("VOICE_CALLBACK_MAX_RETRIES", "2")),
-        gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
+        gemini_api_key=_env_clean("GEMINI_API_KEY", ""),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
         gemini_enable_llm_scoring=_env_bool("GEMINI_ENABLE_LLM_SCORING", True),
         low_confidence_threshold=float(os.getenv("LOW_CONFIDENCE_THRESHOLD", "0.65")),
