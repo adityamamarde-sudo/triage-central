@@ -21,6 +21,8 @@ _TTS_PCM_CACHE: dict[tuple[str, str, str, int, str, str], tuple[float, bytes]] =
 _TTS_CACHE_TTL_SECONDS = 900.0
 _TTS_CACHE_MAX_ENTRIES = 160
 _LOOP_TTS_CLIENTS: dict[int, httpx.AsyncClient] = {}
+_EXOTEL_USERS_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+_EXOTEL_USERS_CACHE_TTL = 30.0
 
 from app.config import Settings
 from app.greeting import generate_chime_pcm
@@ -645,19 +647,29 @@ def parse_exotel_users_response(payload: dict[str, Any]) -> list[dict[str, Any]]
 
 
 async def default_exotel_users_fetcher(settings: Settings) -> list[dict[str, Any]]:
-    """Fetch active employees from Exotel CCM v2 /users?fields=devices (fallback to HUMAN_AGENT_NUMBERS)."""
+    """Fetch active employees from Exotel CCM v2 /users?fields=devices (with 30s TTL cache)."""
     if (
         settings.exotel_account_sid
         and settings.exotel_api_key
         and settings.exotel_api_token
     ):
         ccm_base = _ccm_base_for_subdomain(settings.exotel_subdomain)
+        cache_key = (ccm_base, settings.exotel_account_sid)
+        use_cache = httpx.AsyncClient is _REAL_HTTPX_ASYNC_CLIENT
+        now_m = time.monotonic()
+        if use_cache:
+            cached = _EXOTEL_USERS_CACHE.get(cache_key)
+            if cached and (now_m - cached[0]) < _EXOTEL_USERS_CACHE_TTL:
+                return list(cached[1])
         url = f"{ccm_base}/v2/accounts/{settings.exotel_account_sid}/users?fields=devices"
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(url, auth=(settings.exotel_api_key, settings.exotel_api_token))
                 resp.raise_for_status()
-                return parse_exotel_users_response(resp.json())
+                parsed = parse_exotel_users_response(resp.json())
+                if use_cache:
+                    _EXOTEL_USERS_CACHE[cache_key] = (now_m, list(parsed))
+                return parsed
         except Exception as exc:
             logger.warning("Failed to fetch Exotel employees: %s", exc)
 

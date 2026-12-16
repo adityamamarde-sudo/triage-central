@@ -369,6 +369,7 @@ def create_app(
     system_alerts: list[dict[str, Any]] = []
     pending_laptop_transfers: dict[str, dict[str, Any]] = {}
     pending_pstn_transfers: dict[str, str] = {}
+    dismissed_human_transfers: set[str] = set()
     prewarmed_cb_tts: dict[
         str,
         tuple[float, asyncio.Task[tuple[bytes, str]], asyncio.Task[tuple[bytes, str]] | None, str, str],
@@ -1929,10 +1930,13 @@ async function sendGps() {{
         if mode == "all":
             target_ids = [cid for cid, s in list(manager.calls_by_id.items()) if s.hospital_id == hid]
             for cid in target_ids:
+                dismissed_human_transfers.add(cid)
                 pending_laptop_transfers.pop(cid, None)
                 pending_pstn_transfers.pop(cid, None)
                 sess = manager.calls_by_id.pop(cid, None)
                 if sess is not None:
+                    sess.human_transfer_state = "ENDED"
+                    sess.close_outbound_bridge()
                     manager.active_sessions.pop(sess.session_id, None)
                     if sess in manager.completed_sessions:
                         manager.completed_sessions.remove(sess)
@@ -1944,10 +1948,13 @@ async function sendGps() {{
                 if s.hospital_id == hid and (cid.startswith(("sim-", "CA", "mic-")) or s.from_number.startswith("+919000"))
             ]
             for cid in demo_ids:
+                dismissed_human_transfers.add(cid)
                 pending_laptop_transfers.pop(cid, None)
                 pending_pstn_transfers.pop(cid, None)
                 sess = manager.calls_by_id.pop(cid, None)
                 if sess is not None:
+                    sess.human_transfer_state = "ENDED"
+                    sess.close_outbound_bridge()
                     manager.active_sessions.pop(sess.session_id, None)
                     if sess in manager.completed_sessions:
                         manager.completed_sessions.remove(sess)
@@ -3523,6 +3530,7 @@ async function sendGps() {{
             or (f"Transferred to active employee {employee_name} ({target})" if employee_name else "Operator requested transfer to human agent")
         )
         pending_pstn_transfers[call_id] = target
+        dismissed_human_transfers.add(call_id)
         pending_laptop_transfers.pop(call_id, None)
         manager.broadcast_event({"event_type": "human_transfer.ended", "hospital_id": hid, "call_id": call_id})
 
@@ -3664,22 +3672,39 @@ async function sendGps() {{
             info
             for info in pending_laptop_transfers.values()
             if (info.get("hospital_id") or DEFAULT_HOSPITAL_ID) == hid
+            and info.get("call_id") not in dismissed_human_transfers
             and info.get("call_id") in manager.calls_by_id
+            and manager.calls_by_id[info["call_id"]].human_transfer_state in ("REQUESTED", "CONNECTED")
             and manager.calls_by_id[info["call_id"]].state in ("CONNECTED", "STREAMING", "TRANSFER_PENDING")
         ]
         return {"count": len(active), "hospital_id": hid, "transfers": active}
 
     @app.post("/calls/{call_id}/human-bridge/hangup")
     async def hangup_human_bridge(request: Request, call_id: str) -> dict[str, Any]:
-        """End a bridged/held human transfer call from the dispatcher laptop."""
+        """End a bridged/held human transfer call and dismiss the request permanently."""
         claims = _require_auth(request, DISPATCH_ROLES)
         hid = _hospital_id_from(claims)
-        session = manager.get_call(call_id, hospital_id=hid)
-        if session is None:
-            raise HTTPException(status_code=404, detail="Call not found")
+        dismissed_human_transfers.add(call_id)
         pending_laptop_transfers.pop(call_id, None)
+        session = manager.get_call(call_id, hospital_id=hid)
         manager.broadcast_event({"event_type": "human_transfer.ended", "hospital_id": hid, "call_id": call_id})
+        if session is None:
+            return {"status": "hung_up", "call_id": call_id}
+        session.human_transfer_state = "ENDED"
+        session.transfer_requested = False
+        if session.callback_id and hasattr(repo, "update_voice_callback"):
+            cb_upd = repo.update_voice_callback(
+                session.callback_id,
+                actor=str(claims.get("name") or "DISPATCHER"),
+                reason="Operator closed human transfer request / call",
+                status="COMPLETED",
+                outcome="HUMAN_CLOSED",
+                completed_at=datetime.now(timezone.utc).isoformat(),
+            )
+            _emit_callback_update(cb_upd)
         session.close_outbound_bridge()
+        manager.complete_session(session, abrupt=False, transferred=True)
+        _sync_session_to_db(session)
         return {"status": "hung_up", "call_id": call_id}
 
     @app.websocket("/ws/dispatcher-bridge/{call_id}")
@@ -4047,6 +4072,12 @@ async function sendGps() {{
         incident_id: str = "",
         phone_number: str = "",
     ) -> None:
+        if (
+            sess.call_id in dismissed_human_transfers
+            or sess.human_transfer_state == "ENDED"
+            or sess.state in ("CLOSED", "DISCONNECTED", "TRANSFERRED")
+        ):
+            return
         now_iso = datetime.now(timezone.utc).isoformat()
         sess.human_transfer_state = "REQUESTED"
         sess.transfer_requested = True
@@ -4165,6 +4196,8 @@ async function sendGps() {{
                 elif isinstance(event, DtmfEvent):
                     digit = event.dtmf.digit
                     session.dtmf_digits.append(digit)
+                    if session.call_id in dismissed_human_transfers or session.human_transfer_state == "ENDED":
+                        continue
                     if cfg.exotel_dtmf_transfer_digit and digit == cfg.exotel_dtmf_transfer_digit:
                         if cfg.human_transfer_mode.lower() == "laptop":
                             if session.stream_sid:
@@ -4401,7 +4434,11 @@ async function sendGps() {{
 
         async def _handle_speech_turn(text_en: str, original_text: str) -> bool:
             nonlocal cb_row, responded
-            if cb_row is None or session.human_transfer_state in ("REQUESTED", "CONNECTED"):
+            if (
+                cb_row is None
+                or session.call_id in dismissed_human_transfers
+                or session.human_transfer_state in ("REQUESTED", "CONNECTED", "ENDED")
+            ):
                 return False
             lang = cb_row.get("language_code") or "en-IN"
             cb_id = cb_row["id"]
@@ -4612,6 +4649,8 @@ async function sendGps() {{
                     session.dtmf_digits.append(digit)
                     if stream_sid:
                         await websocket.send_json({"event": "clear", "stream_sid": stream_sid})
+                    if session.call_id in dismissed_human_transfers or session.human_transfer_state == "ENDED":
+                        continue
                     if cb_row is not None:
                         existing_digits = (cb_row.get("dtmf_received") or "") + digit
                         cb_row = repo.update_voice_callback(

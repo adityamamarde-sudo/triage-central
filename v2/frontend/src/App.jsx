@@ -222,7 +222,14 @@ export default function App() {
   const [selectedEmployeePhone, setSelectedEmployeePhone] = useState('')
   const [activeBridgeCall, setActiveBridgeCall] = useState(null)
   const [bridgeMuted, setBridgeMuted] = useState(false)
+  const [clearingCalls, setClearingCalls] = useState(false)
   const bridgeRef = useRef(null)
+  const dismissedTransfersRef = useRef(new Set())
+  const refreshInFlightRef = useRef(false)
+  const refreshPendingRef = useRef(false)
+  const refreshTimerRef = useRef(null)
+  const lastHeavyFetchRef = useRef(0)
+  const hospitalInputsSyncedRef = useRef(false)
 
   const [selectedId, setSelectedId] = useState('')
   const [queueFilter, setQueueFilter] = useState('all')
@@ -370,115 +377,169 @@ export default function App() {
     }
   }, [token])
 
-  const loadDashboardData = useCallback(async () => {
+  const syncHospitalFormInputs = useCallback((hosp) => {
+    if (!hosp) return
+    setHospNameInput(hosp.name || '')
+    setHospCityInput(hosp.city || 'Pune')
+    setHospAddressInput(hosp.address || '')
+    if (hosp.lat != null) setHospLatInput(String(hosp.lat))
+    if (hosp.lon != null) setHospLonInput(String(hosp.lon))
+    setHospPhoneMode(hosp.phone_mode || 'exotel_number')
+    setHospPublicNumber(hosp.public_helpline_number || '')
+    setHospVirtualNumber(hosp.exotel_virtual_number || '')
+    setHospSipUri(hosp.sip_pbx_uri || '')
+    setHospFallbackNums(hosp.fallback_pstn_numbers || '')
+    setHospPhonesInput((hosp.phone_numbers || []).join(', '))
+    setHospAgentNumbersInput(hosp.human_agent_numbers || '')
+  }, [])
+
+  const loadDashboardData = useCallback(async (opts = {}) => {
     if (!token || !user) return
+    const force = Boolean(opts.force)
+    const heavy = Boolean(opts.heavy) || (Date.now() - lastHeavyFetchRef.current > 30000)
+    if (refreshInFlightRef.current) {
+      if (force) refreshPendingRef.current = true
+      return
+    }
+    refreshInFlightRef.current = true
     try {
-      const [h, al, q, lc, cAll, ambs, pts, logs, recs, fups, smsRes, cbRes, htRes, empRes, hospRes] = await Promise.all([
+      const [h, al, q, lc, cAll, ambs, smsRes, cbRes, htRes] = await Promise.all([
         apiFetch('/health', {}, token),
         apiFetch('/alerts', {}, token),
         apiFetch('/queue?include_dispatched=true', {}, token),
         apiFetch('/calls/live', {}, token),
         apiFetch('/calls', {}, token),
         apiFetch('/ambulances', {}, token),
-        apiFetch('/patients', {}, token),
-        apiFetch('/audit-logs?limit=80', {}, token),
-        apiFetch('/recordings?limit=100', {}, token),
-        apiFetch('/followups', {}, token),
         apiFetch('/sms/messages?limit=60', {}, token),
         apiFetch('/voice-callbacks?limit=60', {}, token),
         apiFetch('/human-transfers', {}, token),
-        apiFetch('/employees/active?include_inactive=true', {}, token).catch(() => ({ employees: [] })),
-        apiFetch('/hospitals/current', {}, token).catch(() => null),
       ])
-      if (hospRes?.hospital) {
-        setHospitalInfo(hospRes.hospital)
-        setHospitalApprovals(hospRes.rules_approvals || [])
-        setHospNameInput(hospRes.hospital.name || '')
-        setHospCityInput(hospRes.hospital.city || 'Pune')
-        setHospAddressInput(hospRes.hospital.address || '')
-        if (hospRes.hospital.lat != null) setHospLatInput(String(hospRes.hospital.lat))
-        if (hospRes.hospital.lon != null) setHospLonInput(String(hospRes.hospital.lon))
-        setHospPhoneMode(hospRes.hospital.phone_mode || 'exotel_number')
-        setHospPublicNumber(hospRes.hospital.public_helpline_number || '')
-        setHospVirtualNumber(hospRes.hospital.exotel_virtual_number || '')
-        setHospSipUri(hospRes.hospital.sip_pbx_uri || '')
-        setHospFallbackNums(hospRes.hospital.fallback_pstn_numbers || '')
-        setHospPhonesInput((hospRes.hospital.phone_numbers || []).join(', '))
-        setHospAgentNumbersInput(hospRes.hospital.human_agent_numbers || '')
-      }
-      apiFetch('/hospitals/current/employees?include_inactive=true', {}, token)
-        .then((de) => setHospitalEmployees(de.employees || []))
-        .catch(() => {})
-      apiFetch('/hospitals/current/database-overview', {}, token)
-        .then((ov) => setDbOverview(ov))
-        .catch(() => {})
-      apiFetch('/hospitals/current/onboarding-status', {}, token)
-        .then((onb) => setOnboardingStatus(onb))
-        .catch(() => {})
-      if (user.role === 'Admin' || user.role === 'Supervisor' || user.role === 'Dispatcher') {
-        apiFetch('/api/v1/integration/webhooks/deliveries?limit=15', {}, token)
-          .then((d) => setWebhookDeliveries(d.deliveries || []))
-          .catch(() => {})
-      }
-      if (user.role === 'Admin' || user.role === 'Supervisor') {
-        apiFetch('/api/v1/integration/webhooks', {}, token)
-          .then((w) => setWebhooks(w.webhooks || []))
-          .catch(() => {})
-        apiFetch('/ops/backups?limit=10', {}, token)
-          .then((b) => setBackupsList(b.backups || []))
-          .catch(() => {})
-        apiFetch('/ops/demo-requests?limit=20', {}, token)
-          .then((dr) => setDemoRequestsList(dr.demo_requests || []))
-          .catch(() => {})
-      }
-      apiFetch('/ops/usage', {}, token)
-        .then((u) => {
-          setOpsUsage(u)
-          if (u?.subscription) {
-            setPlanTier(u.subscription.plan_tier || 'starter')
-            setBillingStatus(u.subscription.billing_status || 'trial')
-            setMonthlyQuota(String(u.subscription.monthly_call_quota ?? 500))
+
+      if (heavy) {
+        lastHeavyFetchRef.current = Date.now()
+        Promise.all([
+          apiFetch('/patients', {}, token).catch(() => null),
+          apiFetch('/audit-logs?limit=80', {}, token).catch(() => null),
+          apiFetch('/recordings?limit=100', {}, token).catch(() => null),
+          apiFetch('/followups', {}, token).catch(() => null),
+          apiFetch('/employees/active?include_inactive=true', {}, token).catch(() => null),
+          apiFetch('/hospitals/current', {}, token).catch(() => null),
+          apiFetch('/hospitals/current/employees?include_inactive=true', {}, token).catch(() => null),
+          apiFetch('/hospitals/current/database-overview', {}, token).catch(() => null),
+          apiFetch('/hospitals/current/onboarding-status', {}, token).catch(() => null),
+          apiFetch('/ops/usage', {}, token).catch(() => null),
+        ]).then(([pts, logs, recs, fups, empRes, hospRes, dirEmpRes, dbOvRes, onbRes, usageRes]) => {
+          if (pts) setPatients(pts.patients || [])
+          if (logs) setAuditLogs(logs.logs || [])
+          if (recs) setRecordings(recs.recordings || [])
+          if (fups) setFollowups(fups.followups || [])
+          if (empRes) {
+            const empList = empRes.employees || []
+            setEmployees(empList)
+            setSelectedEmployeePhone((prev) => {
+              if (prev && empList.some((e) => e.phone_number === prev)) return prev
+              const firstActive =
+                empList.find((e) => e.active && e.phone_number) || empList.find((e) => e.phone_number)
+              return firstActive?.phone_number || ''
+            })
+          }
+          if (hospRes?.hospital) {
+            setHospitalInfo(hospRes.hospital)
+            setHospitalApprovals(hospRes.rules_approvals || [])
+            if (!hospitalInputsSyncedRef.current) {
+              syncHospitalFormInputs(hospRes.hospital)
+              hospitalInputsSyncedRef.current = true
+            }
+          }
+          if (dirEmpRes) setHospitalEmployees(dirEmpRes.employees || [])
+          if (dbOvRes) setDbOverview(dbOvRes)
+          if (onbRes) setOnboardingStatus(onbRes)
+          if (usageRes) {
+            setOpsUsage(usageRes)
+            if (usageRes?.subscription) {
+              setPlanTier(usageRes.subscription.plan_tier || 'starter')
+              setBillingStatus(usageRes.subscription.billing_status || 'trial')
+              setMonthlyQuota(String(usageRes.subscription.monthly_call_quota ?? 500))
+            }
           }
         })
-        .catch(() => {})
-      if (user.role === 'Admin' || user.role === 'Supervisor') {
-        apiFetch('/hospitals/current/staff', {}, token)
-          .then((st) => setHospitalStaff(st.staff || []))
-          .catch(() => {})
+
+        if (user.role === 'Admin' || user.role === 'Supervisor' || user.role === 'Dispatcher') {
+          apiFetch('/api/v1/integration/webhooks/deliveries?limit=15', {}, token)
+            .then((d) => setWebhookDeliveries(d.deliveries || []))
+            .catch(() => {})
+        }
+        if (user.role === 'Admin' || user.role === 'Supervisor') {
+          apiFetch('/api/v1/integration/webhooks', {}, token)
+            .then((w) => setWebhooks(w.webhooks || []))
+            .catch(() => {})
+          apiFetch('/ops/backups?limit=10', {}, token)
+            .then((b) => setBackupsList(b.backups || []))
+            .catch(() => {})
+          apiFetch('/ops/demo-requests?limit=20', {}, token)
+            .then((dr) => setDemoRequestsList(dr.demo_requests || []))
+            .catch(() => {})
+          apiFetch('/hospitals/current/staff', {}, token)
+            .then((st) => setHospitalStaff(st.staff || []))
+            .catch(() => {})
+        }
       }
+
       setHealth(h)
       setAlerts(al.alerts || [])
       setQueue(q.items || [])
       setLiveCalls(lc.calls || [])
       setCallsMap(cAll.calls || {})
       setAmbulances(ambs.ambulances || [])
-      setPatients(pts.patients || [])
-      setAuditLogs(logs.logs || [])
-      setRecordings(recs.recordings || [])
-      setFollowups(fups.followups || [])
       setSmsMessages(smsRes.messages || [])
       setVoiceCallbacks(cbRes.callbacks || [])
-      setHumanTransfers(htRes.transfers || [])
-      const empList = empRes.employees || []
-      setEmployees(empList)
-      setSelectedEmployeePhone((prev) => {
-        if (prev && empList.some((e) => e.phone_number === prev)) return prev
-        const firstActive =
-          empList.find((e) => e.active && e.phone_number) || empList.find((e) => e.phone_number)
-        return firstActive?.phone_number || ''
-      })
+      setHumanTransfers(
+        (htRes.transfers || []).filter((t) => !dismissedTransfersRef.current.has(t.call_id))
+      )
     } catch (err) {
       notify(`Refresh warning: ${err.message}`)
+    } finally {
+      refreshInFlightRef.current = false
+      if (refreshPendingRef.current) {
+        refreshPendingRef.current = false
+        setTimeout(() => loadDashboardData({ force: false }), 120)
+      }
     }
-  }, [token, user, notify])
+  }, [token, user, notify, syncHospitalFormInputs])
+
+  const scheduleRefresh = useCallback((delayMs = 350, opts = {}) => {
+    if (refreshTimerRef.current) return
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null
+      loadDashboardData(opts)
+    }, delayMs)
+  }, [loadDashboardData])
 
   useEffect(() => {
     if (!user) return
-    loadDashboardData()
+    loadDashboardData({ force: true, heavy: true })
     if (!autoRefresh) return
-    const id = setInterval(loadDashboardData, 3000)
-    return () => clearInterval(id)
+    const id = setInterval(() => loadDashboardData(), 3000)
+    return () => {
+      clearInterval(id)
+      if (refreshTimerRef.current) {
+        clearTimeout(refreshTimerRef.current)
+        refreshTimerRef.current = null
+      }
+    }
   }, [user, autoRefresh, loadDashboardData])
+
+  useEffect(() => {
+    if (!hospitalModalOpen) return
+    if (hospitalInfo) syncHospitalFormInputs(hospitalInfo)
+    loadDashboardData({ force: true, heavy: true })
+  }, [hospitalModalOpen]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (recordingsModalOpen || auditModalOpen || patientsModalOpen) {
+      loadDashboardData({ force: true, heavy: true })
+    }
+  }, [recordingsModalOpen, auditModalOpen, patientsModalOpen]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Real-time WebSocket stream for word-by-word transcribing, alerts & call lifecycle
   useEffect(() => {
@@ -568,13 +629,16 @@ export default function App() {
             setSelectedId(`INC-${msg.call_id}`)
           }
           if (msg.event_type === 'human_transfer.requested') {
-            setHumanTransfers((prev) => {
-              const filtered = prev.filter((t) => t.call_id !== msg.call_id)
-              return [msg, ...filtered]
-            })
-            notify(`Human transfer requested by ${msg.phone_number || msg.call_id}`)
+            if (!dismissedTransfersRef.current.has(msg.call_id)) {
+              setHumanTransfers((prev) => {
+                const filtered = prev.filter((t) => t.call_id !== msg.call_id)
+                return [msg, ...filtered]
+              })
+              notify(`Human transfer requested by ${msg.phone_number || msg.call_id}`)
+            }
           }
           if (msg.event_type === 'human_transfer.ended') {
+            dismissedTransfersRef.current.add(msg.call_id)
             setHumanTransfers((prev) => prev.filter((t) => t.call_id !== msg.call_id))
             if (bridgeRef.current && bridgeRef.current.callId === msg.call_id) {
               bridgeRef.current.stop({ sendHangup: false })
@@ -585,7 +649,10 @@ export default function App() {
           if (msg.event_type === 'followup.alert' || msg.event_type === 'system.alert') {
             notify(msg.detail || 'New dispatcher alert')
           }
-          loadDashboardData()
+          // Never hammer backend on high-frequency partial transcripts; debounce refresh on finalized events only
+          if (msg.event_type !== 'transcript.partial') {
+            scheduleRefresh(300)
+          }
         }
       } catch {
         // Ignore malformed WS events
@@ -595,7 +662,7 @@ export default function App() {
     return () => {
       ws.close()
     }
-  }, [user, token, loadDashboardData, notify])
+  }, [user, token, scheduleRefresh, notify])
 
   useEffect(() => {
     return () => {
@@ -734,31 +801,50 @@ export default function App() {
   }, [queue, liveCalls, freeAmbulances])
 
   async function handleClearCalls(mode) {
+    if (clearingCalls) return
+    setClearingCalls(true)
+    if (mode === 'all') {
+      if (audioMonitorRef.current) {
+        audioMonitorRef.current.stop()
+        audioMonitorRef.current = null
+        setListeningCallId('')
+      }
+      if (bridgeRef.current) {
+        bridgeRef.current.stop({ sendHangup: false })
+        bridgeRef.current = null
+      }
+      setActiveBridgeCall(null)
+      setHumanTransfers([])
+      setLiveFeed([])
+      setQueue([])
+      setCallsMap({})
+      setLiveCalls([])
+      setRecordings([])
+      setVoiceCallbacks([])
+      setAlerts([])
+      setSelectedId('')
+    } else {
+      setQueue((prev) =>
+        prev.filter((item) => {
+          const cid = String(item.call_id || '')
+          const ph = String(item.phone_number || '')
+          return !(cid.startsWith('sim-') || cid.startsWith('CA') || cid.startsWith('mic-') || ph.startsWith('+919000'))
+        })
+      )
+    }
     try {
       const res = await apiFetch(
         '/admin/clear-calls',
         { method: 'POST', body: JSON.stringify({ mode }) },
         token
       )
-      if (mode === 'all') {
-        if (audioMonitorRef.current) {
-          audioMonitorRef.current.stop()
-          audioMonitorRef.current = null
-          setListeningCallId('')
-        }
-        if (bridgeRef.current) {
-          bridgeRef.current.stop({ sendHangup: false })
-          bridgeRef.current = null
-          setActiveBridgeCall(null)
-        }
-        setHumanTransfers([])
-        setLiveFeed([])
-        setSelectedId('')
-      }
       notify(`Cleared ${res.deleted_calls ?? 0} ${mode === 'all' ? '' : 'demo '}calls & refreshed queue`)
-      await loadDashboardData()
+      await loadDashboardData({ force: true, heavy: false })
     } catch (err) {
       notify(`Clear failed: ${err.message}`)
+      await loadDashboardData({ force: true, heavy: false })
+    } finally {
+      setClearingCalls(false)
     }
   }
 
@@ -914,6 +1000,10 @@ export default function App() {
   }
 
   async function handleHangupLaptopBridge(callId) {
+    if (callId) {
+      dismissedTransfersRef.current.add(callId)
+      setHumanTransfers((prev) => prev.filter((t) => t.call_id !== callId))
+    }
     if (bridgeRef.current) {
       bridgeRef.current.stop({ sendHangup: true })
       bridgeRef.current = null
@@ -926,7 +1016,8 @@ export default function App() {
         // Call may already have ended
       }
     }
-    await loadDashboardData()
+    notify('Call closed & human transfer request ended')
+    scheduleRefresh(150, { force: true })
   }
 
   async function startMicCallRecording() {
@@ -1654,8 +1745,10 @@ export default function App() {
         },
         token
       )
+      dismissedTransfersRef.current.add(callId)
+      setHumanTransfers((prev) => prev.filter((t) => t.call_id !== callId))
       notify(`Transferring call to ${employeeName || targetPhone} (${res.transfer_target || targetPhone})`)
-      await loadDashboardData()
+      scheduleRefresh(150, { force: true })
     } catch (err) {
       notify(`Employee transfer failed: ${err.message}`)
     }
@@ -2041,18 +2134,20 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn-xs btn-ghost"
+                  disabled={clearingCalls}
                   onClick={() => handleClearCalls('demo')}
                   title="Remove test/demo calls while keeping real Exotel phone calls"
                 >
-                  Clear Demo Calls
+                  {clearingCalls ? 'Clearing...' : 'Clear Demo Calls'}
                 </button>
                 <button
                   type="button"
                   className="btn btn-xs btn-danger"
+                  disabled={clearingCalls}
                   onClick={() => handleClearCalls('all')}
                   title="Clear entire call queue and free all ambulances"
                 >
-                  Clear All
+                  {clearingCalls ? 'Clearing...' : 'Clear All'}
                 </button>
               </div>
             )}
@@ -3360,7 +3455,7 @@ export default function App() {
                   className="btn btn-danger btn-xs"
                   onClick={() => handleHangupLaptopBridge(req.call_id)}
                 >
-                  End Request
+                  Close Call
                 </button>
                 <button
                   type="button"

@@ -440,3 +440,63 @@ def test_ai_callback_prewarm_and_parallel_tts_starts_under_two_seconds(
                 if m.get("event") == "mark" and m.get("mark", {}).get("name") == "callback_prompt_done":
                     break
             assert "hi-IN" in tts_requests and "en-IN" in tts_requests
+
+
+def test_close_call_ends_human_transfer_permanently_without_reappearing(tmp_path: Path) -> None:
+    """Verify clicking Close Call / hangup closes the call, clears /human-transfers, and blocks re-triggering."""
+    cfg = Settings(
+        audio_output_dir=tmp_path / "captured_audio",
+        sqlite_db_path=tmp_path / "close_call.db",
+        database_url="",
+        sarvam_api_key="",
+        sarvam_enable_live_stt=False,
+        exotel_enable_greeting=False,
+        followup_auto_enabled=False,
+        exotel_sms_mock=True,
+        human_transfer_mode="laptop",
+        enforce_access_control=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/exotel?sample-rate=8000") as ws:
+            ws.send_json({"event": "connected", "protocol": "CallStream", "version": "1.0.0"})
+            ws.send_json(
+                {
+                    "event": "start",
+                    "sequence_number": "1",
+                    "stream_sid": "MZ_CLOSE_1",
+                    "start": {
+                        "stream_sid": "MZ_CLOSE_1",
+                        "call_sid": "CA_CLOSE_1",
+                        "from": "+919359107858",
+                        "to": "112",
+                    },
+                }
+            )
+            # Caller presses 0 requesting human dispatcher pickup
+            ws.send_json({"event": "dtmf", "stream_sid": "MZ_CLOSE_1", "dtmf": {"digit": "0"}})
+            for _ in range(25):
+                m = ws.receive_json()
+                if m.get("event") == "mark" and m.get("mark", {}).get("name") == "hold_done":
+                    break
+
+            pending = client.get("/human-transfers").json()["transfers"]
+            assert any(t["call_id"] == "CA_CLOSE_1" and t["human_transfer_state"] == "REQUESTED" for t in pending)
+
+            # Dispatcher clicks Close Call (/human-bridge/hangup)
+            hang = client.post("/calls/CA_CLOSE_1/human-bridge/hangup")
+            assert hang.status_code == 200
+            assert hang.json()["status"] == "hung_up"
+
+            # Transfer must stay gone even if a trailing DTMF 0 arrives right before WS finishes closing
+            try:
+                ws.send_json({"event": "dtmf", "stream_sid": "MZ_CLOSE_1", "dtmf": {"digit": "0"}})
+            except Exception:
+                pass
+
+            after = client.get("/human-transfers").json()["transfers"]
+            assert not any(t["call_id"] == "CA_CLOSE_1" for t in after)
+
+            # Calling hangup a second time (e.g. double-click) returns clean 200 OK instead of 404
+            hang2 = client.post("/calls/CA_CLOSE_1/human-bridge/hangup")
+            assert hang2.status_code == 200
