@@ -500,3 +500,69 @@ def test_close_call_ends_human_transfer_permanently_without_reappearing(tmp_path
             # Calling hangup a second time (e.g. double-click) returns clean 200 OK instead of 404
             hang2 = client.post("/calls/CA_CLOSE_1/human-bridge/hangup")
             assert hang2.status_code == 200
+
+
+def test_upload_recorded_call_file_analyzes_and_triggers_ai_callback(tmp_path: Path) -> None:
+    """Verify uploading a recorded call WAV performs full STT/triage/queue/audio save and AI callback."""
+    import io
+    import wave
+    from app.sarvam_client import TranscriptUpdate
+
+    # Build a synthetic audible 8kHz mono 16-bit WAV recording
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x20\x05" * 8000)
+    wav_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    async def _mock_rest_stt(settings, wav_bytes):
+        return TranscriptUpdate(
+            event_type="transcript.final",
+            original_text="हाईवे पर एक्सीडेंट हुआ है, मरीज बेहोश है और बहुत खून बह रहा है।",
+            english_text="There was a highway accident, patient is unconscious and bleeding heavily.",
+            language_code="hi-IN",
+            is_final=True,
+            language_confidence=0.95,
+        )
+
+    app = create_app(_hub_settings(tmp_path), rest_stt_transcriber=_mock_rest_stt)
+    with TestClient(app) as client:
+        headers = _login(client, "superadmin", "super-secret-password")
+        res = client.post(
+            "/calls/upload-recorded",
+            headers=headers,
+            json={
+                "phone_number": "+919359107858",
+                "language_code": "auto",
+                "wav_base64": wav_b64,
+                "landmark": "Swargate, Pune",
+                "priority_customer": True,
+                "trigger_ai_callback": True,
+                "callback_purpose": "confirmation",
+            },
+        )
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["status"] == "analyzed"
+        inc = data["incident"]
+        assert inc["phone_number"] == "+919359107858"
+        assert inc["urgency_level"] == "Critical"
+        assert inc["medical_score"] >= 90
+        assert inc["detected_language"] == "hi-IN"
+        assert inc["landmark"] == "Swargate, Pune"
+        assert inc["priority_customer"] is True
+
+        # Verify audio recording is stored and playable via /calls/{call_id}/audio
+        wav_resp = client.get(f"/calls/{data['call_id']}/audio", headers=headers)
+        assert wav_resp.status_code == 200
+        assert wav_resp.content[:4] == b"RIFF"
+
+        # Verify incident appears in queue & AI callback was initiated on that exact caller number
+        queue_items = client.get("/queue", headers=headers).json()["items"]
+        assert any(q["incident_id"] == inc["incident_id"] for q in queue_items)
+        cb = data["callback"]
+        assert cb is not None
+        assert cb["phone_number"] == "+919359107858"
+        assert cb["language_code"] == "hi-IN"

@@ -309,3 +309,53 @@ export class DispatcherVoiceBridge {
     this.onStateChange?.('stopped')
   }
 }
+
+export function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
+}
+
+export async function decodeAudioFileToMonoWav(file, targetSampleRate = 8000) {
+  const arrayBuffer = await file.arrayBuffer()
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext
+    if (AudioCtx) {
+      const ctx = new AudioCtx()
+      try {
+        const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0))
+        const chCount = audioBuffer.numberOfChannels || 1
+        const length = audioBuffer.length
+        const mono = new Float32Array(length)
+        for (let ch = 0; ch < chCount; ch += 1) {
+          const data = audioBuffer.getChannelData(ch)
+          for (let i = 0; i < length; i += 1) {
+            mono[i] += data[i] / chCount
+          }
+        }
+        const wav = encodeMonoWav16Bit(mono, audioBuffer.sampleRate, targetSampleRate)
+        return {
+          ...wav,
+          rawBase64: '',
+          filename: file.name || 'recorded_call.wav',
+          mimeType: 'audio/wav',
+        }
+      } finally {
+        ctx.close().catch(() => {})
+      }
+    }
+  } catch {
+    // Fallback to raw base64 upload if browser decoder cannot decode this container
+  }
+  return {
+    wavBase64: '',
+    rawBase64: arrayBufferToBase64(arrayBuffer),
+    filename: file.name || 'recorded_call.bin',
+    mimeType: file.type || 'application/octet-stream',
+    durationSeconds: 0,
+  }
+}

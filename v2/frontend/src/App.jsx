@@ -22,11 +22,12 @@ import {
   SlidersHorizontal,
   Square,
   Star,
+  Upload,
   UserCheck,
   Volume2,
 } from 'lucide-react'
 import TriageMap from './components/TriageMap.jsx'
-import { DispatcherVoiceBridge, LiveAudioMonitor, encodeMonoWav16Bit } from './utils/audioTools.js'
+import { DispatcherVoiceBridge, LiveAudioMonitor, decodeAudioFileToMonoWav, encodeMonoWav16Bit } from './utils/audioTools.js'
 
 const TOKEN_KEY = 'triage_central_token'
 
@@ -252,6 +253,7 @@ export default function App() {
   const [patientsModalOpen, setPatientsModalOpen] = useState(false)
   const [recordingsModalOpen, setRecordingsModalOpen] = useState(false)
   const [hospitalModalOpen, setHospitalModalOpen] = useState(false)
+  const [recordedModalOpen, setRecordedModalOpen] = useState(false)
 
   // Phase 11 Multi-Hospital Tenant state
   const [hospitalInfo, setHospitalInfo] = useState(null)
@@ -326,6 +328,17 @@ export default function App() {
   const [simListening, setSimListening] = useState(false)
   const [micRecording, setMicRecording] = useState(false)
   const micStateRef = useRef(null)
+
+  // Recorded Call File Analyzer modal state
+  const [recFile, setRecFile] = useState(null)
+  const [recFilePreviewUrl, setRecFilePreviewUrl] = useState('')
+  const [recPhone, setRecPhone] = useState('+919359107858')
+  const [recLang, setRecLang] = useState('auto')
+  const [recLandmark, setRecLandmark] = useState('')
+  const [recPriority, setRecPriority] = useState(false)
+  const [recCallbackPurpose, setRecCallbackPurpose] = useState('confirmation')
+  const [recAnalyzing, setRecAnalyzing] = useState(false)
+  const [recResult, setRecResult] = useState(null)
 
   // Override form
   const [ovrScore, setOvrScore] = useState(75)
@@ -1100,6 +1113,66 @@ export default function App() {
       }
     } catch (err) {
       notify(`Mic upload failed: ${err.message}`)
+    }
+  }
+
+  function handlePickRecordedFile(file) {
+    if (recFilePreviewUrl) {
+      URL.revokeObjectURL(recFilePreviewUrl)
+    }
+    setRecFile(file || null)
+    setRecResult(null)
+    if (file) {
+      setRecFilePreviewUrl(URL.createObjectURL(file))
+    } else {
+      setRecFilePreviewUrl('')
+    }
+  }
+
+  async function handleAnalyzeRecordedCall(alsoTriggerCallback = false) {
+    if (!recFile) {
+      notify('Choose a recorded call audio file first')
+      return
+    }
+    if (!recPhone.trim()) {
+      notify('Enter caller phone number for queue & AI callback')
+      return
+    }
+    setRecAnalyzing(true)
+    try {
+      const encoded = await decodeAudioFileToMonoWav(recFile, 8000)
+      const body = {
+        phone_number: recPhone.trim(),
+        language_code: recLang || 'auto',
+        landmark: recLandmark.trim(),
+        priority_customer: recPriority,
+        trigger_ai_callback: Boolean(alsoTriggerCallback),
+        callback_purpose: recCallbackPurpose,
+        filename: encoded.filename,
+        mime_type: encoded.mimeType,
+      }
+      if (encoded.wavBase64) body.wav_base64 = encoded.wavBase64
+      if (encoded.rawBase64) body.raw_audio_base64 = encoded.rawBase64
+
+      const res = await apiFetch(
+        '/calls/upload-recorded',
+        { method: 'POST', body: JSON.stringify(body) },
+        token
+      )
+      setRecResult(res)
+      if (res.incident?.incident_id) {
+        setSelectedId(res.incident.incident_id)
+      }
+      notify(
+        alsoTriggerCallback
+          ? `Analyzed recorded call (${res.incident?.medical_score ?? 0}) & initiated AI callback to ${recPhone.trim()}`
+          : `Analyzed recorded call (${res.incident?.medical_score ?? 0}) & added to priority queue`
+      )
+      await loadDashboardData({ force: true, heavy: true })
+    } catch (err) {
+      notify(`Recorded call analysis failed: ${err.message}`)
+    } finally {
+      setRecAnalyzing(false)
     }
   }
 
@@ -1909,13 +1982,25 @@ export default function App() {
 
         <div className="topbar-right">
           {canModify && (
-            <button
-              type="button"
-              className="btn btn-primary btn-xs"
-              onClick={() => setSimModalOpen(true)}
-            >
-              <Plus size={14} /> New / Mic Call
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                onClick={() => setSimModalOpen(true)}
+              >
+                <Plus size={14} /> New / Mic Call
+              </button>
+              <button
+                type="button"
+                className="btn btn-ok btn-xs"
+                onClick={() => {
+                  setRecResult(null)
+                  setRecordedModalOpen(true)
+                }}
+              >
+                <Upload size={14} /> Recorded Call File
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -3127,6 +3212,182 @@ export default function App() {
             Mark caller as Priority Customer (tie-break equal urgency only)
           </label>
         </form>
+      </DialogModal>
+
+      {/* Dialog: Separate Small Window — Recorded Call Audio Analyzer + AI Callback */}
+      <DialogModal
+        open={recordedModalOpen}
+        onClose={() => !recAnalyzing && setRecordedModalOpen(false)}
+        title="Recorded Call Analyzer &amp; AI Callback"
+        labelledBy="rec-analyzer-modal-title"
+        footer={
+          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', justifyContent: 'space-between', width: '100%' }}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              disabled={recAnalyzing}
+              onClick={() => setRecordedModalOpen(false)}
+            >
+              Close
+            </button>
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                disabled={recAnalyzing || !recFile}
+                onClick={() => handleAnalyzeRecordedCall(false)}
+              >
+                <Upload size={13} /> {recAnalyzing ? 'Analyzing...' : 'Analyze Recorded Call'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ok btn-xs"
+                disabled={recAnalyzing || !recFile}
+                onClick={() => handleAnalyzeRecordedCall(true)}
+              >
+                <PhoneCall size={13} /> {recAnalyzing ? 'Processing...' : 'Analyze & AI Callback'}
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <p className="muted" style={{ margin: 0, fontSize: '0.82rem' }}>
+            Upload a pre-recorded call file (<code>.wav</code>, <code>.mp3</code>, <code>.m4a</code>, <code>.ogg</code>, <code>.webm</code>). It runs Sarvam STT + translation, 7-layer filtering, urgency scoring, priority queue dispatch, and AI callback on the caller number.
+          </p>
+
+          <div className="field">
+            <label htmlFor="rec-audio-file">Recorded Call File</label>
+            <input
+              id="rec-audio-file"
+              type="file"
+              accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.aac,.flac"
+              className="input"
+              onChange={(e) => handlePickRecordedFile(e.target.files?.[0] || null)}
+            />
+          </div>
+
+          {recFilePreviewUrl && (
+            <div className="subcard" style={{ padding: '0.5rem 0.65rem' }}>
+              <div className="muted" style={{ fontSize: '0.75rem', marginBottom: '0.3rem' }}>
+                Preview: <strong>{recFile?.name}</strong> ({Math.round((recFile?.size || 0) / 1024)} KB)
+              </div>
+              <audio controls src={recFilePreviewUrl} style={{ width: '100%' }} />
+            </div>
+          )}
+
+          <div className="inline-form-row">
+            <div className="field" style={{ flex: '1 1 160px' }}>
+              <label htmlFor="rec-phone">Caller Phone Number</label>
+              <input
+                id="rec-phone"
+                className="input mono"
+                value={recPhone}
+                onChange={(e) => setRecPhone(e.target.value)}
+                placeholder="+919359107858"
+                required
+              />
+            </div>
+            <div className="field" style={{ flex: '1 1 150px' }}>
+              <label htmlFor="rec-lang">Speech Language</label>
+              <select id="rec-lang" className="select" value={recLang} onChange={(e) => setRecLang(e.target.value)}>
+                <option value="auto">Auto-Detect (Recommended)</option>
+                <option value="hi-IN">Hindi (hi-IN)</option>
+                <option value="mr-IN">Marathi (mr-IN)</option>
+                <option value="en-IN">English (en-IN)</option>
+                <option value="ta-IN">Tamil (ta-IN)</option>
+                <option value="te-IN">Telugu (te-IN)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="inline-form-row">
+            <div className="field" style={{ flex: '2 1 180px' }}>
+              <label htmlFor="rec-landmark">Location / Landmark (Optional)</label>
+              <input
+                id="rec-landmark"
+                className="input"
+                value={recLandmark}
+                onChange={(e) => setRecLandmark(e.target.value)}
+                placeholder="e.g. Swargate Bus Stand, Pune"
+              />
+            </div>
+            <div className="field" style={{ flex: '1 1 150px' }}>
+              <label htmlFor="rec-cb-purpose">AI Callback Script</label>
+              <select
+                id="rec-cb-purpose"
+                className="select"
+                value={recCallbackPurpose}
+                onChange={(e) => setRecCallbackPurpose(e.target.value)}
+              >
+                <option value="confirmation">Confirmation Call</option>
+                <option value="waiting_update">Waiting Status Update</option>
+                <option value="arrival_followup">Arrival Check Call</option>
+              </select>
+            </div>
+          </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.82rem' }}>
+            <input type="checkbox" checked={recPriority} onChange={(e) => setRecPriority(e.target.checked)} />
+            Priority / Registered VIP Caller
+          </label>
+
+          {recResult?.incident && (
+            <div className="subcard" style={{ borderColor: 'rgba(34,197,94,0.55)', background: 'rgba(15,23,42,0.75)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem', flexWrap: 'wrap', gap: '0.35rem' }}>
+                <div>
+                  <span className={`pill ${recResult.incident.urgency_level === 'Critical' ? 'critical' : recResult.incident.urgency_level === 'High' ? 'high' : 'ok'}`}>
+                    Score: {recResult.incident.medical_score ?? recResult.call?.urgency_score ?? 0} &bull; {recResult.incident.urgency_level} (Level {recResult.incident.medical_level})
+                  </span>
+                  <span className="pill" style={{ marginLeft: '0.35rem' }}>
+                    {recResult.incident.detected_language || 'en-IN'}
+                  </span>
+                </div>
+                <span className="mono muted" style={{ fontSize: '0.74rem' }}>{recResult.call_id}</span>
+              </div>
+              <div style={{ fontSize: '0.8rem', marginBottom: '0.35rem' }}>
+                <div><strong>Original:</strong> {recResult.incident.original_transcript || 'No speech captured'}</div>
+                <div><strong>English:</strong> {recResult.incident.english_transcript || 'No translation captured'}</div>
+              </div>
+              {recResult.callback && (
+                <div style={{ fontSize: '0.78rem', marginBottom: '0.45rem' }}>
+                  <span className={`pill ${recResult.callback.status === 'FAILED' ? 'critical' : 'ok'}`}>
+                    AI Callback ({recResult.callback.phone_number}): {recResult.callback.status}
+                  </span>
+                  {recResult.callback.last_error && (
+                    <span className="error-text"> ({recResult.callback.last_error})</span>
+                  )}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ok"
+                  onClick={() => handleTriggerVoiceCallback(recResult.incident.incident_id, 'confirmation')}
+                >
+                  <PhoneCall size={12} /> AI Confirm Call
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => handleTriggerVoiceCallback(recResult.incident.incident_id, 'arrival_followup')}
+                >
+                  <PhoneCall size={12} /> AI Arrival Call
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  onClick={() => {
+                    setSelectedId(recResult.incident.incident_id)
+                    setRecordedModalOpen(false)
+                  }}
+                >
+                  Open in Main Dashboard
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </DialogModal>
 
       {/* Dialog: Dispatcher Override */}

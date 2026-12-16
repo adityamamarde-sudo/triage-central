@@ -3282,42 +3282,58 @@ async function sendGps() {{
             "incident": _repo_get_incident(session.call_id, hospital_id=hid),
         }
 
-    @app.post("/calls/simulate-audio")
-    async def simulate_mic_audio_call(
-        request: Request,
-        payload: dict[str, Any] = Body(...),
+    async def _ingest_recorded_audio_core(
+        *,
+        hid: str,
+        payload: dict[str, Any],
+        call_prefix: str = "mic",
+        actor_label: str = "MIC_RECORDER",
+        prefer_rest_first: bool = False,
     ) -> dict[str, Any]:
-        """Ingest recorded microphone WAV audio, save full recording, and run live Sarvam STT."""
-        claims = _require_auth(request, DISPATCH_ROLES)
-        hid = _hospital_id_from(claims)
+        """Shared ingestion, STT/translation, 7-layer triage, WAV persistence, & optional AI callback for audio."""
         wav_b64 = str(payload.get("wav_base64") or "").strip()
-        if not wav_b64:
-            raise HTTPException(status_code=422, detail="wav_base64 is required")
-        try:
-            raw_wav = base64.b64decode(wav_b64, validate=True)
-            with wave.open(io.BytesIO(raw_wav), "rb") as wf:
-                if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
-                    raise HTTPException(status_code=422, detail="WAV must be mono 16-bit PCM")
-                sample_rate = wf.getframerate()
-                pcm_bytes = wf.readframes(wf.getnframes())
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Invalid WAV payload: {exc}")
+        raw_audio_b64 = str(payload.get("raw_audio_base64") or "").strip()
+        filename = str(payload.get("filename") or "recorded_call.wav").strip() or "recorded_call.wav"
+        mime_type = str(payload.get("mime_type") or "audio/wav").strip() or "audio/wav"
+
+        if not wav_b64 and not raw_audio_b64:
+            raise HTTPException(status_code=422, detail="wav_base64 or raw_audio_base64 is required")
+
+        sample_rate = cfg.default_sample_rate
+        pcm_bytes = b""
+        raw_upload_bytes = b""
+        if wav_b64:
+            try:
+                raw_wav = base64.b64decode(wav_b64, validate=True)
+                with wave.open(io.BytesIO(raw_wav), "rb") as wf:
+                    if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                        raise HTTPException(status_code=422, detail="WAV must be mono 16-bit PCM")
+                    sample_rate = wf.getframerate()
+                    pcm_bytes = wf.readframes(wf.getnframes())
+                raw_upload_bytes = raw_wav
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid WAV payload: {exc}")
+        else:
+            try:
+                raw_upload_bytes = base64.b64decode(raw_audio_b64, validate=True)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid audio payload: {exc}")
 
         phone_number = str(payload.get("phone_number") or "+919820012345").strip()
-        language_code = str(payload.get("language_code") or cfg.sarvam_language_code).strip()
+        language_code = str(payload.get("language_code") or cfg.sarvam_language_code).strip() or "auto"
         priority_customer = bool(payload.get("priority_customer", False))
 
         session = manager.create_session(sample_rate=sample_rate, hospital_id=hid)
-        call_id = f"mic-{uuid.uuid4().hex[:8]}"
+        call_id = f"{call_prefix}-{uuid.uuid4().hex[:8]}"
         start_event = StartEvent(
             event="start",
-            stream_sid=f"mic-stream-{uuid.uuid4().hex[:8]}",
+            stream_sid=f"{call_prefix}-stream-{uuid.uuid4().hex[:8]}",
             start={
-                "stream_sid": f"mic-stream-{uuid.uuid4().hex[:8]}",
+                "stream_sid": f"{call_prefix}-stream-{uuid.uuid4().hex[:8]}",
                 "call_sid": call_id,
-                "account_sid": "mic-recorder",
+                "account_sid": "recorded-call-analyzer" if call_prefix == "rec" else "mic-recorder",
                 "from": phone_number,
                 "to": "112",
                 "custom_parameters": {
@@ -3328,21 +3344,60 @@ async function sendGps() {{
             },
         )
         session = manager.bind_call_id(session, start_event)
-        session._pcm_buffer.extend(pcm_bytes)
-        session.bytes_received = len(pcm_bytes)
-        chunk_bytes = max(320, int(sample_rate * 2 * 0.1))
-        session.chunks_received = max(1, (len(pcm_bytes) + chunk_bytes - 1) // chunk_bytes)
+        if pcm_bytes:
+            session._pcm_buffer.extend(pcm_bytes)
+            session.bytes_received = len(pcm_bytes)
+            chunk_bytes = max(320, int(sample_rate * 2 * 0.1))
+            session.chunks_received = max(1, (len(pcm_bytes) + chunk_bytes - 1) // chunk_bytes)
+        else:
+            chunk_bytes = max(320, int(sample_rate * 2 * 0.1))
 
         pending_llm_tasks: set[asyncio.Task[None]] = set()
-        sarvam_session = await _start_sarvam_for_session(session, language_code, pending_llm_tasks)
-        if sarvam_session is not None and sarvam_session.is_active:
-            for offset in range(0, len(pcm_bytes), chunk_bytes):
-                chunk = pcm_bytes[offset : offset + chunk_bytes]
-                await sarvam_session.send_audio_base64(base64.b64encode(chunk).decode("ascii"))
-                await asyncio.sleep(0.02)
-            await sarvam_session.close(send_end=True)
-            if session.stt_status in ("streaming", "reconnecting"):
-                session.stt_status = "completed"
+        eff_cfg = _resolve_hospital_settings(hid)
+
+        # For uploaded recorded files, run fast batch REST STT first when configured (works across WAV/MP3/M4A/long clips)
+        if prefer_rest_first and (rest_stt_transcriber is not None or eff_cfg.sarvam_api_key):
+            transcriber = rest_stt_transcriber or transcribe_wav_rest
+            try:
+                if rest_stt_transcriber is not None:
+                    upd = await transcriber(eff_cfg, raw_upload_bytes)
+                else:
+                    upd = await transcribe_wav_rest(
+                        eff_cfg,
+                        raw_upload_bytes,
+                        filename=filename if not wav_b64 else "recorded_call.wav",
+                        content_type=mime_type if not wav_b64 else "audio/wav",
+                        language_code=language_code,
+                    )
+                if upd is not None and upd.original_text.strip():
+                    prior = manager.caller_history.get_prior_non_emergency_count(phone_number)
+                    session.handle_transcript_update(
+                        upd,
+                        prior_non_emergency_calls=prior,
+                        low_confidence_threshold=cfg.low_confidence_threshold,
+                        min_speech_seconds=cfg.min_speech_seconds,
+                        silent_rms_threshold=cfg.silent_rms_threshold,
+                        repeated_call_threshold=cfg.repeated_call_threshold,
+                    )
+                    session.stt_status = "completed"
+                    if active_llm_advisor is not None:
+                        t_llm = asyncio.create_task(_run_llm_triage_update(session))
+                        pending_llm_tasks.add(t_llm)
+                        t_llm.add_done_callback(pending_llm_tasks.discard)
+            except Exception as exc:
+                logger.warning("Batch REST transcription failed for %s: %s", call_id, exc)
+
+        # If no transcript yet and PCM is available, try live streaming Sarvam STT
+        if not session.original_transcript and pcm_bytes:
+            sarvam_session = await _start_sarvam_for_session(session, language_code, pending_llm_tasks)
+            if sarvam_session is not None and sarvam_session.is_active:
+                for offset in range(0, len(pcm_bytes), chunk_bytes):
+                    chunk = pcm_bytes[offset : offset + chunk_bytes]
+                    await sarvam_session.send_audio_base64(base64.b64encode(chunk).decode("ascii"))
+                    await asyncio.sleep(0.015)
+                await sarvam_session.close(send_end=True)
+                if session.stt_status in ("streaming", "reconnecting"):
+                    session.stt_status = "completed"
 
         if pending_llm_tasks:
             await asyncio.gather(*list(pending_llm_tasks), return_exceptions=True)
@@ -3355,7 +3410,7 @@ async function sendGps() {{
                     event_type="transcript.final",
                     original_text=fallback_text,
                     english_text=fallback_text,
-                    language_code=language_code,
+                    language_code=language_code if language_code != "auto" else "en-IN",
                     is_final=True,
                     language_confidence=0.9,
                 ),
@@ -3387,16 +3442,82 @@ async function sendGps() {{
                 location_text=str(payload["landmark"]),
                 landmark=str(payload["landmark"]),
                 location_source="landmark",
-                actor="MIC_RECORDER",
+                actor=actor_label,
                 hospital_id=hid,
             )
+
+        final_inc = _repo_get_incident(session.call_id, hospital_id=hid)
+        cb_result: dict[str, Any] | None = None
+        if bool(payload.get("trigger_ai_callback", False)) and final_inc is not None:
+            cb_purpose = str(payload.get("callback_purpose") or "confirmation").strip()
+            if cb_purpose not in ("confirmation", "arrival_followup", "waiting_update"):
+                cb_purpose = "confirmation"
+            cb_lang = str(final_inc.get("detected_language") or language_code or "en-IN").strip()
+            if cb_lang == "auto":
+                cb_lang = "en-IN"
+            ambs = repo.list_ambulances(hospital_id=hid)
+            free_count = sum(1 for a in ambs if a.get("availability"))
+            nat_part, en_part = build_bilingual_callback_parts(
+                final_inc,
+                purpose=cb_purpose,
+                language_code=cb_lang,
+                free_ambulances=free_count,
+            )
+            script = f"[{cb_lang}] {nat_part} || [en-IN] {en_part}" if nat_part else en_part
+            cb = repo.create_voice_callback(
+                hospital_id=hid,
+                incident_id=final_inc["incident_id"],
+                call_id=final_inc["call_id"],
+                phone_number=phone_number,
+                purpose=cb_purpose,
+                language_code=cb_lang,
+                medical_level=int(final_inc.get("medical_level") or 3),
+                max_retries=cfg.voice_callback_max_retries,
+                bot_script_played=script,
+                actor=actor_label,
+            )
+            cb_result = await _dial_voice_callback(cb["id"], actor=actor_label)
+
         return {
-            "status": "recorded",
+            "status": "analyzed" if call_prefix == "rec" else "recorded",
             "call_id": session.call_id,
             "hospital_id": hid,
             "call": session.to_summary(),
-            "incident": _repo_get_incident(session.call_id, hospital_id=hid),
+            "incident": final_inc,
+            "callback": cb_result,
         }
+
+    @app.post("/calls/simulate-audio")
+    async def simulate_mic_audio_call(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Ingest recorded microphone WAV audio, save full recording, and run live Sarvam STT."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        return await _ingest_recorded_audio_core(
+            hid=hid,
+            payload=payload,
+            call_prefix="mic",
+            actor_label="MIC_RECORDER",
+            prefer_rest_first=False,
+        )
+
+    @app.post("/calls/upload-recorded")
+    async def upload_recorded_call_audio(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, Any]:
+        """Analyze an uploaded recorded call file (STT, translation, 7-layer triage, WAV save & optional AI callback)."""
+        claims = _require_auth(request, DISPATCH_ROLES)
+        hid = _hospital_id_from(claims)
+        return await _ingest_recorded_audio_core(
+            hid=hid,
+            payload=payload,
+            call_prefix="rec",
+            actor_label=str(claims.get("name") or "RECORDED_CALL_UPLOAD"),
+            prefer_rest_first=True,
+        )
 
     @app.get("/calls/{call_id}/audio")
     async def get_call_audio(request: Request, call_id: str, download: bool = False) -> Response:

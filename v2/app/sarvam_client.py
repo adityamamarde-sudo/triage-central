@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import io
 import json
 import logging
 import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode
+import wave
 
 import httpx
 import websockets
@@ -538,36 +540,87 @@ class SarvamLiveSession:
         self._receiver_task = None
 
 
+def _split_wav_chunks(wav_bytes: bytes, max_chunk_seconds: float = 25.0) -> list[bytes]:
+    """Split a long WAV into <=25s WAV chunks to stay within Sarvam REST 30s per-request limit."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate()
+            channels = wf.getnchannels()
+            width = wf.getsampwidth()
+            n_frames = wf.getnframes()
+            if rate <= 0 or n_frames <= int(rate * (max_chunk_seconds + 2.0)):
+                return [wav_bytes]
+            chunk_frames = int(rate * max_chunk_seconds)
+            chunks: list[bytes] = []
+            for offset in range(0, n_frames, chunk_frames):
+                wf.setpos(offset)
+                raw = wf.readframes(min(chunk_frames, n_frames - offset))
+                if not raw:
+                    continue
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as out_wf:
+                    out_wf.setnchannels(channels)
+                    out_wf.setsampwidth(width)
+                    out_wf.setframerate(rate)
+                    out_wf.writeframes(raw)
+                chunks.append(buf.getvalue())
+            return chunks or [wav_bytes]
+    except Exception:
+        return [wav_bytes]
+
+
 async def transcribe_wav_rest(
     settings: Settings,
     wav_bytes: bytes,
+    *,
+    filename: str = "call.wav",
+    content_type: str = "audio/wav",
+    language_code: str | None = None,
 ) -> TranscriptUpdate | None:
-    """Fallback batch Sarvam REST STT (`saaras:v3`) + English translation for complete call WAV."""
+    """Batch Sarvam REST STT (`saaras:v3`) + English translation for recorded call audio."""
     if not settings.sarvam_api_key or not wav_bytes:
         return None
 
     stt_url = "https://api.sarvam.ai/speech-to-text"
-    try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(
-                stt_url,
-                headers={"api-subscription-key": settings.sarvam_api_key},
-                files={"file": ("call.wav", wav_bytes, "audio/wav")},
-                data={"model": "saaras:v3", "mode": "transcribe"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    except Exception as exc:
-        logger.warning("Sarvam REST STT fallback failed: %s", exc)
-        return None
+    audio_chunks = _split_wav_chunks(wav_bytes) if content_type == "audio/wav" else [wav_bytes]
+    form_data: dict[str, str] = {"model": "saaras:v3", "mode": "transcribe"}
+    if language_code and language_code.strip().lower() not in ("", "auto", "unknown"):
+        form_data["language_code"] = language_code.strip()
 
-    transcript = str(data.get("transcript") or "").strip()
+    transcript_parts: list[str] = []
+    detected_lang = "en-IN"
+    conf_scores: list[float] = []
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for idx, chunk_bytes in enumerate(audio_chunks):
+                chunk_name = filename if len(audio_chunks) == 1 else f"chunk_{idx}_{filename}"
+                resp = await client.post(
+                    stt_url,
+                    headers={"api-subscription-key": settings.sarvam_api_key},
+                    files={"file": (chunk_name, chunk_bytes, content_type)},
+                    data=form_data,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                txt = str(data.get("transcript") or "").strip()
+                if txt:
+                    transcript_parts.append(txt)
+                chunk_lang = str(data.get("language_code") or "").strip()
+                if chunk_lang and (idx == 0 or not detected_lang):
+                    detected_lang = chunk_lang
+                if data.get("language_probability") is not None:
+                    conf_scores.append(float(data["language_probability"]))
+    except Exception as exc:
+        logger.warning("Sarvam REST STT failed: %s", exc)
+        if not transcript_parts:
+            return None
+
+    transcript = " ".join(transcript_parts).strip()
     if not transcript:
         return None
 
-    lang_code = str(data.get("language_code") or "en-IN").strip() or "en-IN"
-    prob_raw = data.get("language_probability")
-    confidence = float(prob_raw) if prob_raw is not None else 0.9
+    lang_code = detected_lang or "en-IN"
+    confidence = sum(conf_scores) / len(conf_scores) if conf_scores else 0.9
 
     english_text = transcript
     if not lang_code.lower().startswith("en"):
@@ -591,5 +644,5 @@ async def transcribe_wav_rest(
         english_text=english_text,
         language_code=lang_code,
         is_final=True,
-        language_confidence=confidence,
+        language_confidence=round(confidence, 4),
     )
