@@ -316,3 +316,127 @@ def test_exotel_callback_preserves_env_subdomain_and_retries_cluster_on_401(
     assert len(captured_urls) == 2
     assert "api.in.exotel.com" in captured_urls[0]
     assert "api.exotel.com" in captured_urls[1]
+
+
+def test_ai_callback_prewarm_and_parallel_tts_starts_under_two_seconds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify TTS pre-warms at dial time and parallel synthesis avoids sequential multi-second delay."""
+    import asyncio
+    import time
+    import httpx
+    from app.callback_service import synthesize_bilingual_tts_pcm
+    from app.greeting import generate_chime_pcm
+
+    # 1. Parallel bilingual synthesis runs concurrently (takes ~0.25s instead of 0.50s)
+    async def _slow_tts(text: str, lang: str):
+        await asyncio.sleep(0.25)
+        return generate_chime_pcm(8000), "slow_mock"
+
+    t0 = time.perf_counter()
+    pcm, mode = asyncio.run(
+        synthesize_bilingual_tts_pcm(
+            _slow_tts,
+            text_native="नमस्ते",
+            native_lang="hi-IN",
+            text_english="Hello",
+            sample_rate=8000,
+        )
+    )
+    elapsed_parallel = time.perf_counter() - t0
+    assert mode == "slow_mock+en"
+    assert len(pcm) > 0
+    assert elapsed_parallel < 0.42
+
+    # 2. Live dial triggers pre-warm immediately so WS StartEvent streams audio right away
+    tts_requests: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict):
+            self._body = body
+            self.status_code = 200
+            self.text = "ok"
+            self.content = b"ok"
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._body
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, **kwargs):
+            if "Calls/connect" in url:
+                await asyncio.sleep(0.15)
+                return _FakeResp({"Call": {"Sid": "CA-PREWARM-1", "Status": "in-progress"}})
+            if "text-to-speech" in url:
+                lang_code = (kwargs.get("json") or {}).get("target_language_code", "en-IN")
+                tts_requests.append(lang_code)
+                await asyncio.sleep(0.15)
+                fake_b64 = base64.b64encode(generate_chime_pcm(8000)).decode("ascii")
+                return _FakeResp({"audios": [fake_b64]})
+            return _FakeResp({})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    cfg = Settings(
+        audio_output_dir=tmp_path / "captured_audio",
+        sqlite_db_path=tmp_path / "prewarm.db",
+        database_url="",
+        sarvam_api_key="sk_prewarm_live_key",
+        sarvam_enable_live_stt=False,
+        exotel_enable_greeting=False,
+        followup_auto_enabled=False,
+        exotel_sms_mock=True,
+        exotel_account_sid="triagecentral1",
+        exotel_api_key="k1",
+        exotel_api_token="t1",
+        exotel_subdomain="api.exotel.com",
+        exotel_caller_id="02048565903",
+        exotel_flow_id="1421163",
+        enforce_access_control=False,
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        inc = client.post(
+            "/calls/simulate",
+            json={
+                "phone_number": "+919359107858",
+                "language_code": "hi-IN",
+                "original_text": "अस्पताल सहायता चाहिए",
+                "english_text": "Need hospital help",
+            },
+        ).json()["incident"]
+
+        cb = client.post(
+            f"/incidents/{inc['incident_id']}/voice-callback",
+            json={"purpose": "confirmation", "language_code": "hi-IN"},
+        ).json()["callback"]
+        assert cb["id"] in app.state.prewarmed_cb_tts
+
+        # Simulate brief ring delay then caller answers -> WS audio must arrive almost instantaneously (< 0.25s)
+        import time as _t
+        _t.sleep(0.20)
+        with client.websocket_connect(f"/ws/exotel/callback?callback_id={cb['id']}") as ws:
+            ws.send_json({"event": "connected", "protocol": "CallStream", "version": "1.0.0"})
+            ws.send_json({"event": "start", "sequence_number": "1", "stream_sid": "MZ_PW", "start": {"stream_sid": "MZ_PW", "call_sid": "CA-PREWARM-1"}})
+            t_start = _t.perf_counter()
+            first_msg = ws.receive_json()
+            first_audio_delay = _t.perf_counter() - t_start
+            assert first_msg["event"] == "media"
+            assert first_audio_delay < 0.25
+            # Drain until callback_prompt_done mark
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("event") == "mark" and m.get("mark", {}).get("name") == "callback_prompt_done":
+                    break
+            assert "hi-IN" in tts_requests and "en-IN" in tts_requests

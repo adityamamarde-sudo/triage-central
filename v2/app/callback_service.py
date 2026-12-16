@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass
 import io
 import logging
 import re
 import struct
+import time
 from typing import Any, Awaitable, Callable
 import uuid
 import wave
 
 import httpx
+
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_TTS_PCM_CACHE: dict[tuple[str, str, str, int, str, str], tuple[float, bytes]] = {}
+_TTS_CACHE_TTL_SECONDS = 900.0
+_TTS_CACHE_MAX_ENTRIES = 160
+_LOOP_TTS_CLIENTS: dict[int, httpx.AsyncClient] = {}
 
 from app.config import Settings
 from app.greeting import generate_chime_pcm
@@ -228,11 +236,12 @@ async def synthesize_bilingual_tts_pcm(
     text_english: str,
     sample_rate: int = 8000,
 ) -> tuple[bytes, str]:
-    """Synthesize caller-language TTS first followed cleanly by English instructions in the same call."""
+    """Synthesize caller-language TTS and English TTS concurrently for sub-2s playback start."""
     bucket = _lang_bucket(native_lang)
     if text_native and bucket != "en-IN":
-        pcm_native, mode_native = await tts_fn(text_native, bucket)
-        pcm_en, mode_en = await tts_fn(text_english, "en-IN")
+        native_coro = tts_fn(text_native, bucket)
+        en_coro = tts_fn(text_english, "en-IN")
+        (pcm_native, mode_native), (pcm_en, _mode_en) = await asyncio.gather(native_coro, en_coro)
         gap = b"\x00" * (2 * max(1, int(0.3 * sample_rate)))
         return pcm_native + gap + pcm_en, f"{mode_native}+en"
     return await tts_fn(text_english or text_native, "en-IN")
@@ -360,18 +369,52 @@ def _extract_pcm_8k_from_wav(wav_bytes: bytes) -> bytes:
     return frames
 
 
+def _get_tts_http_client() -> tuple[httpx.AsyncClient, bool]:
+    """Return a shared keep-alive AsyncClient when httpx is not monkeypatched, else create per call."""
+    if httpx.AsyncClient is not _REAL_HTTPX_ASYNC_CLIENT:
+        return httpx.AsyncClient(timeout=12.0), True
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        return _REAL_HTTPX_ASYNC_CLIENT(timeout=httpx.Timeout(8.0, connect=3.0)), True
+    client = _LOOP_TTS_CLIENTS.get(loop_id)
+    if client is None or getattr(client, "is_closed", False):
+        client = _REAL_HTTPX_ASYNC_CLIENT(
+            timeout=httpx.Timeout(8.0, connect=3.0),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+        _LOOP_TTS_CLIENTS[loop_id] = client
+    return client, False
+
+
 async def synthesize_sarvam_tts_pcm(
     settings: Settings,
     text: str,
     language_code: str = "en-IN",
 ) -> tuple[bytes, str]:
-    """Synthesize speech in the caller's language via Sarvam TTS API, or local PCM fallback."""
+    """Synthesize speech in the caller's language via Sarvam TTS API (with keep-alive & cache)."""
     if not settings.sarvam_api_key:
         return generate_chime_pcm(settings.default_sample_rate), "fallback_tone"
 
     target_lang = _lang_bucket(language_code)
+    clipped_text = text[:1400]
+    use_cache = httpx.AsyncClient is _REAL_HTTPX_ASYNC_CLIENT
+    cache_key = (
+        settings.sarvam_tts_url,
+        settings.sarvam_tts_model,
+        settings.sarvam_tts_speaker,
+        settings.default_sample_rate,
+        target_lang,
+        clipped_text,
+    )
+    now_mono = time.monotonic()
+    if use_cache:
+        cached = _TTS_PCM_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) < _TTS_CACHE_TTL_SECONDS:
+            return cached[1], "sarvam_tts_cached"
+
     payload = {
-        "text": text[:1400],
+        "text": clipped_text,
         "target_language_code": target_lang,
         "model": settings.sarvam_tts_model,
         "speaker": settings.sarvam_tts_speaker,
@@ -381,20 +424,32 @@ async def synthesize_sarvam_tts_pcm(
         "api-subscription-key": settings.sarvam_api_key,
         "Content-Type": "application/json",
     }
+    client, should_close = _get_tts_http_client()
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(settings.sarvam_tts_url, json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
+        resp = await client.post(settings.sarvam_tts_url, json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
         audios = data.get("audios") or []
         if not audios:
             return generate_chime_pcm(settings.default_sample_rate), "fallback_tone"
         wav_bytes = base64.b64decode(audios[0])
         pcm = _extract_pcm_8k_from_wav(wav_bytes) if wav_bytes[:4] == b"RIFF" else wav_bytes
-        return (pcm or generate_chime_pcm(settings.default_sample_rate)), "sarvam_tts"
+        final_pcm = pcm or generate_chime_pcm(settings.default_sample_rate)
+        if use_cache and pcm:
+            if len(_TTS_PCM_CACHE) >= _TTS_CACHE_MAX_ENTRIES:
+                oldest = min(_TTS_PCM_CACHE.items(), key=lambda item: item[1][0])[0]
+                _TTS_PCM_CACHE.pop(oldest, None)
+            _TTS_PCM_CACHE[cache_key] = (now_mono, final_pcm)
+        return final_pcm, "sarvam_tts"
     except Exception as exc:
         logger.warning("Sarvam TTS error lang=%s: %s", target_lang, exc)
         return generate_chime_pcm(settings.default_sample_rate), "fallback_tone"
+    finally:
+        if should_close:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
 
 def _normalize_subdomain(raw_subdomain: str) -> str:

@@ -80,6 +80,7 @@ from app.callback_service import (
     DtmfDecision,
     ExotelUsersFetcherFn,
     TtsSynthesizerFn,
+    _lang_bucket,
     build_bilingual_callback_parts,
     build_callback_script,
     classify_callback_speech,
@@ -368,6 +369,10 @@ def create_app(
     system_alerts: list[dict[str, Any]] = []
     pending_laptop_transfers: dict[str, dict[str, Any]] = {}
     pending_pstn_transfers: dict[str, str] = {}
+    prewarmed_cb_tts: dict[
+        str,
+        tuple[float, asyncio.Task[tuple[bytes, str]], asyncio.Task[tuple[bytes, str]] | None, str, str],
+    ] = {}
     started_monotonic = time.monotonic()
     started_at_iso = datetime.now(timezone.utc).isoformat()
 
@@ -435,6 +440,7 @@ def create_app(
     app.state.sms_queue = sms_queue
     app.state.webhook_dispatcher = webhook_dispatcher
     app.state.pending_laptop_transfers = pending_laptop_transfers
+    app.state.prewarmed_cb_tts = prewarmed_cb_tts
 
     async def _upload_recording_if_configured(session: CallStreamSession) -> None:
         """Upload finalized WAV to Supabase Storage when configured."""
@@ -2720,10 +2726,65 @@ async function sendGps() {{
         )
         return cb_row
 
+    def _schedule_callback_tts_prewarm(cb_row: dict[str, Any]) -> None:
+        """Start synthesizing bilingual callback audio immediately at dial time (while phone rings)."""
+        cb_id = str(cb_row.get("id") or "").strip()
+        if not cb_id or cb_id in prewarmed_cb_tts:
+            return
+        hid = str(cb_row.get("hospital_id") or DEFAULT_HOSPITAL_ID)
+        eff_cfg = _resolve_hospital_settings(hid)
+        # Keep mocked test harnesses without API keys running synchronously at WS StartEvent
+        if tts_synthesizer is not None or not eff_cfg.sarvam_api_key:
+            return
+        # Evict stale pre-warm entries (>180s) to bound memory
+        now_m = time.monotonic()
+        stale_ids = [k for k, v in prewarmed_cb_tts.items() if (now_m - v[0]) > 180.0]
+        for k in stale_ids:
+            prewarmed_cb_tts.pop(k, None)
+
+        lang = str(cb_row.get("language_code") or "en-IN").strip() or "en-IN"
+        inc = _repo_get_incident(cb_row["incident_id"], hospital_id=hid) if cb_row.get("incident_id") else None
+        if inc and lang in ("", "auto"):
+            lang = str(inc.get("detected_language") or "en-IN")
+        ambs = repo.list_ambulances(hospital_id=hid)
+        free_count = sum(1 for a in ambs if a.get("availability"))
+        inc_for_script = inc or {
+            "medical_level": cb_row.get("medical_level", 3),
+            "status": "WAITING",
+            "eta_range": "being estimated by dispatch",
+        }
+        native_part, en_part = build_bilingual_callback_parts(
+            inc_for_script,
+            purpose=cb_row.get("purpose") or "confirmation",
+            language_code=lang,
+            free_ambulances=free_count,
+        )
+        bucket = _lang_bucket(lang)
+
+        async def _synth_eff(text_val: str, lang_val: str) -> tuple[bytes, str]:
+            return await synthesize_sarvam_tts_pcm(eff_cfg, text_val, lang_val)
+
+        if native_part and bucket != "en-IN":
+            t_nat = asyncio.create_task(_synth_eff(native_part, bucket))
+            t_en = asyncio.create_task(_synth_eff(en_part, "en-IN"))
+        else:
+            t_nat = asyncio.create_task(_synth_eff(en_part or native_part, "en-IN"))
+            t_en = None
+        prewarmed_cb_tts[cb_id] = (now_m, t_nat, t_en, bucket, lang)
+
+        # Opportunistically cache common DTMF follow-up phrases in background so keypresses 1/2/0 respond instantly
+        for quick_key in ("confirmed_1", "transfer", "hold_for_human", "wrong_key"):
+            q_nat, q_en = get_bilingual_phrase_parts(lang, quick_key)
+            if q_nat and bucket != "en-IN":
+                asyncio.create_task(_synth_eff(q_nat, bucket))
+            if q_en:
+                asyncio.create_task(_synth_eff(q_en, "en-IN"))
+
     async def _dial_voice_callback(callback_id: str, *, actor: str = "SYSTEM") -> dict[str, Any]:
         cb = repo.get_voice_callback(callback_id)
         if cb is None:
             raise NotFoundError(f"Voice callback {callback_id} not found")
+        _schedule_callback_tts_prewarm(cb)
         hid = str(cb.get("hospital_id") or DEFAULT_HOSPITAL_ID)
         attempt = int(cb.get("attempt_count", 0)) + 1
         dial_res = await active_callback_dialer(cb)
@@ -4226,6 +4287,12 @@ async function sendGps() {{
         transferred = False
         stop_received = False
 
+        async def _send_pcm_frames(pcm_bytes: bytes, *, mark_name: str = "") -> None:
+            if not stream_sid or not pcm_bytes:
+                return
+            for frame in build_outbound_media_frames(pcm_bytes, stream_sid, mark_name=mark_name):
+                await websocket.send_json(frame)
+
         async def _play_bilingual_tts(
             text_native: str,
             native_lang: str,
@@ -4234,15 +4301,19 @@ async function sendGps() {{
         ) -> None:
             if not stream_sid or not (text_native or text_english):
                 return
-            pcm, _mode = await synthesize_bilingual_tts_pcm(
-                active_tts_synthesizer,
-                text_native=text_native,
-                native_lang=native_lang,
-                text_english=text_english,
-                sample_rate=session.sample_rate,
-            )
-            for frame in build_outbound_media_frames(pcm, stream_sid, mark_name=mark_name):
-                await websocket.send_json(frame)
+            bucket = _lang_bucket(native_lang)
+            if text_native and bucket != "en-IN":
+                # Launch native and English TTS concurrently; stream native audio immediately as soon as ready
+                t_nat = asyncio.create_task(active_tts_synthesizer(text_native, bucket))
+                t_en = asyncio.create_task(active_tts_synthesizer(text_english, "en-IN"))
+                pcm_native, _ = await t_nat
+                await _send_pcm_frames(pcm_native, mark_name="")
+                pcm_en, _ = await t_en
+                gap = b"\x00" * (2 * max(1, int(0.25 * session.sample_rate)))
+                await _send_pcm_frames(gap + pcm_en, mark_name=mark_name)
+                return
+            pcm, _ = await active_tts_synthesizer(text_english or text_native, "en-IN")
+            await _send_pcm_frames(pcm, mark_name=mark_name)
 
         async def _play_bilingual_phrase(lang: str, phrase_key: str) -> None:
             nat_text, en_text = get_bilingual_phrase_parts(lang, phrase_key)
@@ -4507,7 +4578,19 @@ async function sendGps() {{
                                 bot_script_played=combined_script,
                             )
                         )
-                        await _play_bilingual_tts(native_part, lang, en_part, mark_name="callback_prompt_done")
+                        prewarm_entry = prewarmed_cb_tts.pop(cb_row["id"], None)
+                        if prewarm_entry is not None and (time.monotonic() - prewarm_entry[0]) <= 120.0:
+                            _, t_nat, t_en, _pw_bucket, _pw_lang = prewarm_entry
+                            pcm_nat, _ = await t_nat
+                            if t_en is not None:
+                                await _send_pcm_frames(pcm_nat, mark_name="")
+                                pcm_en, _ = await t_en
+                                gap = b"\x00" * (2 * max(1, int(0.25 * session.sample_rate)))
+                                await _send_pcm_frames(gap + pcm_en, mark_name="callback_prompt_done")
+                            else:
+                                await _send_pcm_frames(pcm_nat, mark_name="callback_prompt_done")
+                        else:
+                            await _play_bilingual_tts(native_part, lang, en_part, mark_name="callback_prompt_done")
 
                     def _on_cb_transcript(upd: TranscriptUpdate) -> None:
                         if upd.is_final:
